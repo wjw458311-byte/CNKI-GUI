@@ -1,0 +1,15 @@
+# 浏览器配置与登录状态
+/chrome_cnki_profile/
+/edge_profile_copy/
+
+# Python 环境与缓存
+/.venv/
+__pycache__/
+*.py[cod]
+
+# 本机 IDE 配置
+/.idea/
+
+# 知网导出文件
+CNKI-*.xls
+CNKI_*.xls
