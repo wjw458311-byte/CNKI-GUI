@@ -72,11 +72,12 @@ def log(msg):
         print(msg, flush=True)
 
 
-def _body():
+def _body(limit=None, timeout=3000):
     try:
-        return PAGE.inner_text("body") or ""
+        t = PAGE.inner_text("body", timeout=timeout) or ""
     except Exception:
         return ""
+    return t[:limit] if limit else t
 
 
 VERIFY_JS = """() => {
@@ -137,6 +138,12 @@ def boot():
         UD, executable_path=EXE, headless=False, locale="zh-CN",
         viewport={"width": 1400, "height": 900}, accept_downloads=True)
     PAGE = CTX.pages[0] if CTX.pages else CTX.new_page()
+    try:
+        CTX.on("page", lambda pg: _accept_dialogs(pg))
+    except Exception:
+        pass
+    for _pg in CTX.pages:
+        _accept_dialogs(_pg)
 
 
 def call(fn, *args):
@@ -190,7 +197,7 @@ def do_search(journal, year=None):
 def set_per50():
     for _ in range(5):
         try:
-            PAGE.locator("#perPageDiv .sort-default").click(); PAGE.wait_for_timeout(400)
+            PAGE.locator("#perPageDiv .sort-default").click(timeout=5000); PAGE.wait_for_timeout(400)
             PAGE.locator("#perPageDiv .sort-list li[data-val='50'] a").first.click(timeout=3000)
             break
         except Exception:
@@ -201,7 +208,7 @@ def set_per50():
 def clear_sel():
     for _ in range(3):
         try:
-            if PAGE.inner_text("#selectCount").strip() == "0":
+            if PAGE.inner_text("#selectCount", timeout=2000).strip() == "0":
                 return
         except Exception:
             pass
@@ -213,7 +220,7 @@ def clear_sel():
 
 def curpage():
     try:
-        return int(PAGE.input_value("#curPageHid"))
+        return int(PAGE.input_value("#curPageHid", timeout=2000))
     except Exception:
         return -1
 
@@ -250,7 +257,7 @@ def select_upto(want):
         if looks_like_verify():
             raise NeedVerify()
         try:
-            cnt = int(PAGE.inner_text("#selectCount") or 0)
+            cnt = int(PAGE.inner_text("#selectCount", timeout=3000) or 0)
         except Exception:
             cnt = 0
         if cnt >= want:
@@ -262,45 +269,120 @@ def select_upto(want):
     return cnt
 
 
-def export_xls(path):
-    ep = None
-    for _ in range(3):
+def _accept_dialogs(pg):
+    """页面弹 confirm/alert（导出时偶尔有）→ 自动点确定"""
+    try:
+        pg.on("dialog", lambda d: (log("      （自动确认弹窗：%s）" % str(d.message)[:40]), d.accept()))
+    except Exception:
+        pass
+
+
+def _new_page(before, timeout=20):
+    """等 '新开页' 或 '原页跳转' 到文献管理中心。返回 page 或 None"""
+    end = time.time() + timeout
+    while time.time() < end:
+        check_stop()
+        for pg in CTX.pages:
+            if pg not in before:
+                try: pg.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception: pass
+                return pg
+        u = (PAGE.url or "").lower()
+        if ("export" in u) or ("manage" in u):
+            return PAGE
+        try: PAGE.wait_for_timeout(500)
+        except Exception: time.sleep(0.5)
+    return None
+
+
+def _open_export():
+    """打开导出页：先 JS 直点「自定义」，不行再走 hover 两级菜单"""
+    before = list(CTX.pages)
+    try:
+        clicked = PAGE.evaluate("""() => {const a=document.querySelector("a[exporttype='selfDefine']"); if(a){ a.click(); return true; } return false; }""")
+        if clicked:
+            pg = _new_page(before, 20)
+            if pg is not None:
+                _accept_dialogs(pg)
+                return pg
+    except Exception:
+        pass
+    for k in range(3):
+        check_stop()
         try:
-            PAGE.locator("a:has-text('导出与分析'):visible").first.hover(); PAGE.wait_for_timeout(500)
-            PAGE.locator("a:has-text('导出文献'):visible").first.hover(); PAGE.wait_for_timeout(500)
-            with CTX.expect_page(timeout=15000) as pi:
-                PAGE.locator("a[exporttype='selfDefine']:visible").first.click()
-            ep = pi.value; break
-        except Exception:
-            PAGE.wait_for_timeout(800)
-    if ep is None:
-        return False
-    ep.wait_for_timeout(2000)
-    chk = "els=>els.filter(e=>e.checked).length"
-    for _ in range(6):
-        if ep.eval_on_selector_all("input[name='newdefine_selfFiledList']", chk) >= 13:
-            break
-        try:
-            ep.locator("a[onclick*='checkAllFields']").first.click()
+            PAGE.locator("a:has-text('导出与分析'):visible").first.hover(timeout=5000)
+            PAGE.wait_for_timeout(600)
+            PAGE.locator("a:has-text('导出文献'):visible").first.hover(timeout=5000)
+            PAGE.wait_for_timeout(600)
         except Exception:
             pass
-        ep.wait_for_timeout(700)
-    n = ep.eval_on_selector_all("input[name='newdefine_selfFiledList']", chk)
-    if n < 13:
-        log("      字段只勾了 %d 个，放弃这次" % n)
-        try: ep.close()
-        except Exception: pass
+        try:
+            PAGE.locator("a[exporttype='selfDefine']:visible").first.click(timeout=5000)
+        except Exception:
+            try:
+                PAGE.evaluate("""() => {const a=document.querySelector("a[exporttype='selfDefine']"); if(a) a.click();}""")
+            except Exception:
+                pass
+        pg = _new_page(before, 12)
+        if pg is not None:
+            _accept_dialogs(pg)
+            return pg
+        log("      (导出菜单第 %d 次没打开，重试)" % (k + 1))
+    return None
+
+
+def export_xls(path):
+    """导出当前已选的文献 → path。菜单/新页面/字段/下载 全程兜底，不用人管。"""
+    ep = _open_export()
+    if ep is None:
+        log("      ✗ 打不开导出页（导出菜单没有反应）")
         return False
+    same_page = (ep is PAGE)
     ok = False
     try:
-        with ep.expect_download(timeout=150000) as dl:
-            ep.locator("#litoexcel").click()
-        dl.value.save_as(str(path))
-        ok = True
-    except Exception:
-        ok = False
-    try: ep.close()
-    except Exception: pass
+        reached = False
+        for _ in range(40):
+            check_stop()
+            if ep.locator("input[name='newdefine_selfFiledList']").count() > 0:
+                reached = True; break
+            try: ep.wait_for_timeout(500)
+            except Exception: pass
+        if not reached:
+            log("      ✗ 导出页没出现字段列表（可能卡在登录/验证）")
+            return False
+        chk = "els=>els.filter(e=>e.checked).length"
+        for _ in range(8):
+            n = ep.eval_on_selector_all("input[name='newdefine_selfFiledList']", chk)
+            if n >= 13: break
+            try: ep.locator("a[onclick*='checkAllFields']").first.click(timeout=3000)
+            except Exception: pass
+            try: ep.wait_for_timeout(600)
+            except Exception: pass
+        n = ep.eval_on_selector_all("input[name='newdefine_selfFiledList']", chk)
+        if n < 13:
+            try:
+                ep.evaluate("""() => {document.querySelectorAll("input[name='newdefine_selfFiledList']").forEach(c=>{ if(!c.checked) c.click(); });}""")
+                ep.wait_for_timeout(600)
+            except Exception: pass
+            n = ep.eval_on_selector_all("input[name='newdefine_selfFiledList']", chk)
+        if n < 13:
+            log("      ✗ 字段只勾了 %d 个，放弃这次" % n)
+            return False
+        for k in range(3):
+            check_stop()
+            try:
+                with ep.expect_download(timeout=45000) as dl:
+                    ep.evaluate("""() => {const b=document.querySelector('#litoexcel'); if(b) b.click();}""")
+                dl.value.save_as(str(path))
+                ok = True; break
+            except Exception:
+                log("      (点 xls 没接到下载，第 %d 次，再来)" % (k + 1))
+                try: ep.wait_for_timeout(1500)
+                except Exception: pass
+    finally:
+        if not same_page:
+            try: ep.close()
+            except Exception: pass
     return ok
 
 
