@@ -58,6 +58,7 @@ UD = str(BASE / "edge_profile_copy")
 OUT = _pick_out()
 DST = OUT / "期刊下载"
 CAP = 6000
+RECOVER_WAIT = 300   # 碰到验证：关浏览器→等5分钟→从学校 VPN 重来
 PER = 50
 ADV = "https://kns.cnki.net/kns8s/AdvSearch"
 
@@ -144,8 +145,9 @@ def _lv_raw(pg):
     except Exception:
         pass
     try:
-        u = (pg.url or "").lower()
-        if ("verify" in u) or ("captcha" in u):
+        from urllib.parse import urlsplit
+        path = urlsplit(pg.url or "").path.lower()
+        if ("/verify" in path) or ("/captcha" in path):
             return True
     except Exception:
         pass
@@ -170,202 +172,6 @@ def check_stop():
     if STOP:
         raise Stopped()
 
-
-
-# ------------------------------------------------------------ 自动点选验证（视觉模型）
-_KEY_NAMES = ["key.txt", "_key.txt"]
-_VISION = ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro", "glm-5.3-flash"]
-
-
-def _api_key():
-    for fn in _KEY_NAMES:
-        p = BASE / fn
-        try:
-            if p.exists():
-                t = p.read_text(encoding="utf-8").strip()
-                if t.startswith("sk-"):
-                    return t
-        except Exception:
-            pass
-    return ""
-
-
-def _verify_hint(pg):
-    """读页面上的 请依次点击【甲,乙,丙】 提示，并找弹窗区域 box"""
-    try:
-        t = pg.inner_text("body", timeout=2000) or ""
-    except Exception:
-        return None, None
-    m = re.search(r"请依次点击\s*[【\[]\s*([^】\]]+?)\s*[】\]]", t)
-    if not m:
-        return None, None
-    hint = m.group(1).strip()
-    try:
-        box = pg.evaluate("""() => {
-            const all = [...document.querySelectorAll('*')];
-            let el = all.find(e => e.children.length === 0 && (e.textContent || '').includes('请依次点击'));
-            if (!el) return null;
-            let p = el;
-            for (let i = 0; i < 8 && p; i++) {
-                const r = p.getBoundingClientRect();
-                if (r.width >= 180 && r.width < 1200 && r.height >= 120 && r.height < 800) return {x: r.x, y: r.y, w: r.width, h: r.height};
-                p = p.parentElement;
-            }
-            return null;
-        }""")
-    except Exception:
-        box = None
-    return hint, box
-
-
-def _ask_vision(png_bytes, hint, w, h, model, key):
-    import base64, requests
-    b64 = base64.b64encode(png_bytes).decode()
-    text = ("这是一个按顺序点击文字的验证码图片。请依次点击的字是：%s。\n"
-            "请仔细看图（字可能被旋转、倒置、变色、倾斜），找出这几个字在图中的位置。\n"
-            "只输出一个 JSON 数组，不要任何解释：[[x1,y1],[x2,y2],[x3,y3]]\n"
-            "坐标是这张图片的像素坐标（图片宽 %d，高 %d），必须是整数，顺序就是点击顺序。") % (hint, w, h)
-    payload = {"model": model, "max_tokens": 2000,
-               "messages": [{"role": "user", "content": [
-                   {"type": "text", "text": text},
-                   {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}]}]}
-    r = requests.post("https://token.ai-galaxy.com/v1/chat/completions",
-                      headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-                      json=payload, timeout=120)
-    if r.status_code != 200:
-        return None
-    j = r.json()
-    msg = j["choices"][0]["message"]
-    s = (msg.get("content") or "") + "\n" + (msg.get("reasoning_content") or "")
-    m = re.search(r"\[\[\s*\d+.*?\]\]", s, re.S)
-    if not m:
-        return None
-    try:
-        arr = json.loads(m.group(0))
-        return [[int(a[0]), int(a[1])] for a in arr if isinstance(a, (list, tuple)) and len(a) >= 2]
-    except Exception:
-        return None
-
-
-HUMAN_WAIT = 60      # 验证弹出来以后，等你手动点的最长时间（秒）
-RECOVER_WAIT = 300   # 等满没人点 → 当作你走开了 → 清缓存重开后，隔这么久再启动（秒）
-
-
-def _vision_assist(pg):
-    """只做识别提示：把要依次点的字（附参考坐标）打在日志里，不替你点"""
-    if pg is None:
-        return
-    key = _api_key()
-    if not key:
-        return
-    hint, box = _verify_hint(pg)
-    if not hint or not box:
-        return
-    toks = [t for t in re.split(r"[,，、\s]+", hint) if t]
-    pad = 6
-    clip = {"x": max(0, box["x"] - pad), "y": max(0, box["y"] - pad),
-            "width": box["w"] + pad * 2, "height": box["h"] + pad * 2}
-    try:
-        png = pg.screenshot(clip=clip)
-    except Exception:
-        return
-    W, H = int(clip["width"]), int(clip["height"])
-    for model in _VISION:
-        try:
-            coords = _ask_vision(png, hint, W, H, model, key)
-        except Exception:
-            coords = None
-        if coords and len(coords) >= len(toks):
-            parts = []
-            for i, t in enumerate(toks):
-                parts.append("%s→(约 %d,%d)" % (t, int(clip["x"] + coords[i][0]), int(clip["y"] + coords[i][1])))
-            log("      🤖 辅助(%s)：请在验证图上依次点  %s" % (model, "；".join(parts)))
-            return
-    log("      🤖 辅助：这次没认出坐标，你直接看图点吧")
-
-
-def wait_human_verify(pg, timeout=60):
-    """等人手动点掉验证：每秒看它还弹不弹；消失=已通过 返回 True，超时返回 False"""
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        check_stop()
-        try:
-            if pg is None or not looks_like_verify(pg):
-                return True
-        except Exception:
-            pass
-        time.sleep(1)
-    return False
-
-
-def try_solve_verify():
-    """检测到验证 → 用视觉模型认字找坐标 → 鼠标依次点掉。成功返回 True"""
-    pg = LAST_VERIFY_PAGE
-    if pg is None or (hasattr(pg, "is_closed") and pg.is_closed()):
-        pg = None
-        for p2 in list(CTX.pages):
-            try:
-                if looks_like_verify(p2):
-                    pg = p2
-                    break
-            except Exception:
-                pass
-    if pg is None:
-        log("      [solver] 没找到带验证的页面 (ctx.pages=%d)" % len(CTX.pages))
-        return False
-    try:
-        log("      [solver] 验证页: %s | %s" % ((pg.title() or "")[:40], (pg.url or "")[:80]))
-    except Exception:
-        pass
-    key = _api_key()
-    if not key:
-        log("      (没有 key.txt → 不能自动点验证)")
-        return False
-    for model in _VISION:
-        check_stop()
-        hint, box = _verify_hint(pg)
-        if not hint or not box:
-            log("      [solver] 读不到提示或弹框 hint=%r box=%r" % (str(hint)[:50], box))
-            try:
-                (BASE / "_verify_debug.txt").write_text((pg.inner_text("body", timeout=2000) or "")[:4000], encoding="utf-8")
-                pg.screenshot(path=str(BASE / "_verify_debug.png"))
-            except Exception:
-                pass
-            return False
-        toks = [t for t in re.split(r"[,，、\s]+", hint) if t]
-        pad = 6
-        clip = {"x": max(0, box["x"] - pad), "y": max(0, box["y"] - pad),
-                "width": box["w"] + pad * 2, "height": box["h"] + pad * 2}
-        try:
-            png = pg.screenshot(clip=clip)
-        except Exception as e:
-            log("      [solver] 截图失败: %s" % str(e)[:80])
-            return False
-        W, H = int(clip["width"]), int(clip["height"])
-        try:
-            coords = _ask_vision(png, hint, W, H, model, key)
-        except Exception as e:
-            log("      (问 %s 出错: %s)" % (model, str(e)[:60]))
-            coords = None
-        if not coords or len(coords) < len(toks):
-            log("      (%s 没给出坐标，换下一个模型)" % model)
-            continue
-        log("      🤖 %s 给了坐标 %s → 用鼠标点 %s" % (model, coords[:len(toks)], hint))
-        try:
-            for i, tok in enumerate(toks):
-                x = min(max(0, int(coords[i][0])), W - 1)
-                y = min(max(0, int(coords[i][1])), H - 1)
-                pg.mouse.click(clip["x"] + x, clip["y"] + y)
-                pg.wait_for_timeout(700)
-            pg.wait_for_timeout(1500)
-            still = looks_like_verify(pg)
-        except Exception:
-            still = True
-        if not still:
-            log("      ✔ 自动点选验证过了（%s）" % model)
-            return True
-        log("      ✗ %s 点的位置不对 → 换模型/换截图再试" % model)
-    return False
 
 
 # ------------------------------------------------------------ 清缓存 / 重开
@@ -410,44 +216,29 @@ def boot():
 
 
 def call(fn, *args):
-    """调 fn(*args)；蹦出图片验证 → 等你手点(60s)；没人点→清缓存重开，隔5分钟再启动"""
-    global VERIFY_COUNT, SLOW
+    """调 fn(*args)；蹦出图片验证 → 关浏览器、等5分钟、从学校 VPN 重来"""
+    global VERIFY_COUNT, SLOW, _VPN_ADV_URL
     for k in range(10):
         check_stop()
         try:
             return fn(*args)
         except NeedVerify:
             VERIFY_COUNT += 1
-            log("   ⚠ 知网弹了图片验证（第 %d 次）→ 你先点它（%d 秒内）；不动的话我自己识别着点" % (VERIFY_COUNT, HUMAN_WAIT))
-            pg = LAST_VERIFY_PAGE
-            try:
-                _vision_assist(pg)
-            except Stopped:
-                raise
-            except Exception as e:
-                log("   (辅助识别没成: %s)" % str(e)[:80])
-            if pg is not None and wait_human_verify(pg, HUMAN_WAIT):
-                log("   ✔ 你点过了验证 → 继续")
-                SLOW = min(4.0, SLOW * 1.15)
-                continue
-            log("   ⏰ %d 秒没动静 → 我自己来识别着点…" % HUMAN_WAIT)
-            try:
-                solved = try_solve_verify()
-            except Stopped:
-                raise
-            except Exception as e:
-                log("   (自动识别出错: %s)" % str(e)[:80])
-                solved = False
-            if solved:
-                log("   ✔ 自动点选验证过了 → 继续")
-                SLOW = min(4.0, SLOW * 1.15)
-                continue
-            log("   ✗ 自动也没过 → 清缓存、重开浏览器，隔 %d 分钟后再启动" % (RECOVER_WAIT // 60))
-            clear_cache("图片验证超时")
+            log("   ⚠ 知网弹了图片验证（第 %d 次）→ 按约定：关浏览器，等 5 分钟，再从学校 VPN 重新进" % VERIFY_COUNT)
+            clear_cache("图片验证")
             boot()
+            _VPN_ADV_URL = None
+            log("   ⏳ 等 %d 分钟…（期间可点停止）" % (RECOVER_WAIT // 60))
             for _ in range(RECOVER_WAIT):
                 check_stop()
                 time.sleep(1)
+            log("   ⏰ 5 分钟到 → 重新走学校 VPN → CNKI 高级检索")
+            try:
+                ensure_vpn()
+            except Stopped:
+                raise
+            except Exception as e:
+                log("   VPN 重登出错: %s" % str(e)[:100])
             continue
     raise RuntimeError("连续遇到图片验证 %d 次，先停一下，过几分钟再试" % VERIFY_COUNT)
 
@@ -457,6 +248,98 @@ def safe(s):
 
 
 # ------------------------------------------------------------ 检索
+# ------------------------------------------------------------ 学校 WebVPN 登录（免验证码）
+VPN_HOME = "https://vpn2.qhnu.edu.cn/"
+_VPN_ADV_URL = None
+
+
+def _vpn_creds():
+    try:
+        t = (BASE / "key.txt").read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return None, None
+    m1 = re.search(r"(?:用户名|账号|学号)\s*[：:]\s*(\S+)", t)
+    m2 = re.search(r"密码\s*[：:]\s*(\S+)", t)
+    if m1 and m2:
+        return m1.group(1), m2.group(1)
+    return None, None
+
+
+def _wait_newpage(before, timeout=15):
+    end = time.time() + timeout
+    while time.time() < end:
+        for pg in CTX.pages:
+            if pg not in before and not pg.is_closed():
+                try: pg.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception: pass
+                return pg
+        PAGE.wait_for_timeout(400)
+    return None
+
+
+def ensure_vpn():
+    """登录学校 WebVPN → 点「CNKI中国知网」→ 点「高级检索」→ 把 ADV 换成经 VPN 的高级检索地址。
+    学号/密码从 key.txt 读；登录态存在 edge_profile_copy 里，过期才需要重新填。"""
+    global _VPN_ADV_URL, PAGE
+    if _VPN_ADV_URL:
+        return True
+    try:
+        PAGE.goto(VPN_HOME + "login", wait_until="domcontentloaded", timeout=60000)
+    except Exception as e:
+        log("   VPN 登录页打不开: %s" % str(e)[:80]); return False
+    PAGE.wait_for_timeout(2000)
+    if PAGE.locator("input[name=password]").count() or ("登录" in (PAGE.title() or "")):
+        try:
+            cas = PAGE.get_by_text("CAS统一身份认证登录")
+            if cas.count():
+                cas.first.click(); PAGE.wait_for_timeout(2500)
+        except Exception: pass
+        if PAGE.locator("#username").count():
+            u, pv = _vpn_creds()
+            if not u or not pv:
+                log("   key.txt 里没找到 用户名/密码（要写成 用户名：xxx / 密码：xxx）→ 没法自动登录")
+                return False
+            try:
+                PAGE.fill("#username", u)
+                PAGE.fill("#password", pv)
+                PAGE.get_by_role("button", name="登录").first.click()
+            except Exception as e:
+                log("   填学号密码出错: %s" % str(e)[:80]); return False
+            for _ in range(30):
+                PAGE.wait_for_timeout(1000)
+                if PAGE.get_by_role("link", name=re.compile("CNKI", re.I)).count():
+                    break
+    try:
+        link = PAGE.get_by_role("link", name=re.compile("CNKI", re.I)).first
+        if not link.count():
+            log("   （VPN 门户上没找到 CNKI 链接，可能还没登录成功）"); return False
+        before = list(CTX.pages)
+        link.click()
+        cn = _wait_newpage(before, 15) or PAGE
+        cn.wait_for_timeout(3000)
+    except Exception as e:
+        log("   点 CNKI 链接出错: %s" % str(e)[:80]); return False
+    try:
+        adv = None
+        for _ in range(30):
+            loc = cn.locator("a").filter(has_text="高级检索")
+            if loc.count(): adv = loc.first; break
+            cn.wait_for_timeout(500)
+        if adv is None:
+            log("   知网页面上没找到 高级检索 链接"); return False
+        before2 = list(CTX.pages)
+        adv.click()
+        pg2 = _wait_newpage(before2, 12) or cn
+        pg2.wait_for_timeout(2500)
+    except Exception as e:
+        log("   点 高级检索 出错: %s" % str(e)[:80]); return False
+    _VPN_ADV_URL = pg2.url
+    PAGE = pg2
+    globals()["ADV"] = pg2.url
+    log("   ✅ 学校 WebVPN 已登录，经 VPN 进入 CNKI 高级检索")
+    return True
+
+
 def do_search(journal, year=None):
     check_stop()
     PAGE.goto(ADV, wait_until="domcontentloaded", timeout=60000)
@@ -846,8 +729,9 @@ def sort_master(master):
 # ------------------------------------------------------------ 主流程
 def run(journal=None):
     """整个流程入口：GUI 和命令行都调这个"""
-    global PW, STOP, VERIFY_COUNT, SLOW
+    global PW, STOP, VERIFY_COUNT, SLOW, _VPN_ADV_URL
     STOP = False; VERIFY_COUNT = 0; SLOW = 1.0
+    _VPN_ADV_URL = None      # 每本刊都重新走一遍 门户→CNKI→高级检索，拿当次的 VPN 地址（带 captchaId 那种 URL 换个上下文会失效）
     j = (journal or JOURNAL).strip()
     if not j:
         j = input("请输入文献来源（刊名）：").strip()
@@ -859,6 +743,12 @@ def run(journal=None):
         PW = pw
         boot()
         try:
+            try:
+                ensure_vpn()
+            except Stopped:
+                raise
+            except Exception as e:
+                log("   VPN 登录流程出错: %s" % str(e)[:100])
             total = call(do_search, j)
             log("知网总数：%d" % total)
             if total == 0:
