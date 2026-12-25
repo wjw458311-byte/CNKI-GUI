@@ -12,15 +12,20 @@ CNKI 题录合并小工具  v2
 · 去重口径：除 URL 列（第 17 列）外，其余各列全相同即算同一条。
 · 只有「曾用名/变体」的刊需要写进下面 ALIAS（一般新刊不用管）。
 """
-import os, re, sys
+import os, re, sys, time
 from collections import Counter
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
     pass
 
-SRC = "D:/浏览器下载"
-DST = "D:/浏览器下载/期刊下载"
+SRC = "D:/python/CNKI"
+try:
+    import glob as _g
+    _ds = sorted([d for d in _g.glob(SRC + "/期刊下载_20*") if os.path.isdir(d)], reverse=True)
+    DST = _ds[0] if _ds else SRC + "/期刊下载_" + time.strftime("%Y%m%d")
+except Exception:
+    DST = SRC + "/期刊下载_" + time.strftime("%Y%m%d")
 EXE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
 UD = "D:/研一文献/zotero_import/edge_profile_copy"
 ADV = "https://kns.cnki.net/kns8s/AdvSearch"
@@ -45,6 +50,8 @@ ALIAS = {
     "欧洲": "欧洲研究",
     "西欧研究": "欧洲研究",
     "西欧研究(参考资料)": "欧洲研究",
+    "教育研究通讯": "清华大学教育研究",
+    "紫光阁": "旗帜",
     "农业图书情报": "农业图书情报学报",
 }
 

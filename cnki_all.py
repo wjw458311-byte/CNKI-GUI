@@ -46,17 +46,30 @@ def _pick_out():
     env = os.environ.get("CNKI_OUT", "").strip()
     if env:
         return Path(env)
-    d = Path(r"D:/浏览器下载")
-    if d.exists():
-        return d
-    dl = Path.home() / "Downloads" / "CNKI下载"
-    return dl
+    for cand in (r"D:/python/CNKI", r"D:/浏览器下载"):
+        d = Path(cand)
+        if d.exists():
+            return d
+    return Path.home() / "Downloads" / "CNKI下载"
 
 
 EXE = _find_edge()
 UD = str(BASE / "edge_profile_copy")
 OUT = _pick_out()
-DST = OUT / "期刊下载"
+
+
+def _pick_dst():
+    """总表目录：OUT 下最新的「期刊下载*」文件夹（带日期那个）；没有就用今天的日期新建 期刊下载_YYYYMMDD"""
+    try:
+        ds = sorted([x for x in OUT.glob("期刊下载_20*") if x.is_dir()], key=lambda x: x.name, reverse=True)
+        if ds:
+            return ds[0]
+    except Exception:
+        pass
+    return OUT / ("期刊下载_" + time.strftime("%Y%m%d"))
+
+
+DST = _pick_dst()
 CAP = 6000
 RECOVER_WAIT = 300   # 碰到验证：关浏览器→等5分钟→从学校 VPN 重来
 PER = 50
@@ -155,6 +168,7 @@ def _lv_raw(pg):
 
 
 LAST_VERIFY_PAGE = None
+_CUR_JOURNAL = None       # 当前在跑的刊名（来自你给的清单）；合并时用它当表名+统一来源列
 _LAST_TOTAL = None
 
 
@@ -670,34 +684,41 @@ def fetch_list(journal, target):
 
 # ------------------------------------------------------------ 合并 / 排序
 def merge_out(keep=False):
-    """把 OUT 里的分件并进总表。keep=True → 分件留着（当进度用，重跑才跳得过去）"""
+    """把 OUT 里的分件并进总表。keep=True → 分件留着。
+    归组 / 总表名 / 「文献来源」列 一律用当前这本刊的刊名 _CUR_JOURNAL（即你清单里的写法）：
+    旧名（教育研究通讯、紫光阁…）的行也并回本表，并把来源列改成现名。"""
     files = [f for f in sorted(os.listdir(OUT)) if f.upper().startswith("CNKI-") and f.lower().endswith(".xls")]
     groups = {}
     for f in files:
         d = CM.parse(str(OUT / f))
         if not d:
             continue
-        c = CM.canon_of(d["rows"])
+        c = _CUR_JOURNAL or CM.canon_of(d["rows"])
         groups.setdefault(c, []).append({"file": f, "rows": d["rows"], "prefix": d["prefix"], "suffix": d["suffix"]})
     res = []
     for canon in sorted(groups):
         items = groups[canon]
         master = DST / ("CNKI_%s.xls" % canon)
         seen = set(); outrows = []
+
+        def _add(r):
+            r = list(r)
+            if len(r) > 4:
+                r[4] = canon
+            k = CM.keyof(r)
+            if k not in seen:
+                seen.add(k); outrows.append(r)
+
         if master.exists():
             m = CM.parse(str(master))
             if m:
                 for r in m["rows"]:
-                    k = CM.keyof(r)
-                    if k not in seen:
-                        seen.add(k); outrows.append(r)
+                    _add(r)
         raw = 0
         for it in items:
             raw += len(it["rows"])
             for r in it["rows"]:
-                k = CM.keyof(r)
-                if k not in seen:
-                    seen.add(k); outrows.append(r)
+                _add(r)
         body = items[0]["prefix"] + chr(10)
         body += chr(10).join("<tr><td>" + "</td><td>".join(CM.esc(c) for c in r) + "</td></tr>" for r in outrows)
         body += chr(10) + items[0]["suffix"]
@@ -729,7 +750,7 @@ def sort_master(master):
 # ------------------------------------------------------------ 主流程
 def run(journal=None):
     """整个流程入口：GUI 和命令行都调这个"""
-    global PW, STOP, VERIFY_COUNT, SLOW, _VPN_ADV_URL
+    global PW, STOP, VERIFY_COUNT, SLOW, _VPN_ADV_URL, _CUR_JOURNAL
     STOP = False; VERIFY_COUNT = 0; SLOW = 1.0
     _VPN_ADV_URL = None      # 每本刊都重新走一遍 门户→CNKI→高级检索，拿当次的 VPN 地址（带 captchaId 那种 URL 换个上下文会失效）
     j = (journal or JOURNAL).strip()
@@ -737,6 +758,7 @@ def run(journal=None):
         j = input("请输入文献来源（刊名）：").strip()
     if not j:
         return
+    _CUR_JOURNAL = j
     log("== 刊名：%s ==" % j)
     OUT.mkdir(exist_ok=True); DST.mkdir(exist_ok=True)
     with sync_playwright() as pw:
