@@ -81,6 +81,11 @@ def _body(limit=None, timeout=3000):
 
 
 VERIFY_JS = """() => {
+    const tEls = [...document.querySelectorAll('div,span,p,h1,h2,h3,h4,label,b,strong')].filter(e => e.children.length === 0 && /请完成安全验证|请依次点击/.test(e.textContent || ''));
+    for (const e of tEls) {
+        const r = e.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight) return true;
+    }
     const e = document.querySelector('#tCaptchaDyMainWrap') || document.querySelector('.tencent-captcha-dy__warp');
     if (e) {
         const r = e.getBoundingClientRect();
@@ -182,10 +187,10 @@ def do_search(journal, year=None):
     PAGE.evaluate("()=>{const b=document.querySelector('input.btn-search'); if(b) b.click();}")
     for _ in range(40):
         check_stop()
-        if PAGE.locator("#selectCheckAll1").count():
-            break
         if looks_like_verify():
             raise NeedVerify()
+        if PAGE.locator("#selectCheckAll1").count():
+            break
         if "暂无数据" in _body()[:2000]:
             return 0
         PAGE.wait_for_timeout(1000)
