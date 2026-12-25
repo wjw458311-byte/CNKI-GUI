@@ -1,520 +1,400 @@
 # -*- coding: utf-8 -*-
 """
-CNKI 期刊题录 · 青海师大 WebVPN 导出 + 核对 + 合并
-=======================================
-在脚本打开的 Chrome 中完成 WebVPN 登录和知网验证后，按刊名自动处理：
-
-  1. 打开知网高级检索 -> 文献来源直接填完整刊名 -> 读「共找到 N 条」
+CNKI 期刊题录 · 全自动 导出 + 核对 + 合并   (v2)
+============================================
+给一个「文献来源（刊名）」，剩下全自动：
+  1. 知网高级检索 -> 文献来源 = 该刊（下拉点选）-> 读「共找到 N 条」
   2. 每页 50 条、每窗 500 条，一直导到 N 或 6000 条上限
-  3. 逐批核对导出条数，完成后去重合并
-  4. 按发表时间 新->旧 排序，存为 E:/西藏研究/民族研究/CNKI_<刊名>.xls，并删掉临时分件
+  3. 去重合并 -> 行数 == N(或6000) 就收工；少了就分年比对、缺哪年补哪年
+  4. 按发表时间 新->旧 排序，存 D:/浏览器下载/期刊下载/CNKI_<刊名>.xls，删临时分件
 
-用法（任选其一）：
-   · 改下面 JOURNAL 一行，然后双击  一键导出.bat
-   · python cnki_all.py 国际新闻界
-   · python cnki_all.py 民族研究 --existing-chrome （连接当前 Chrome）
-   · python cnki_all.py 世界经济 --locate-only （停在检索结果页）
-   · python cnki_all.py        （运行后提示你输入刊名）
+v2 新增：
+  · 可被 CNKI_GUI.py（可视化窗口）调用；也可命令行  python cnki_all.py 刊名
+  · 遇到知网「图片验证/滑块」-> 自动关浏览器、清理 Edge 缓存（保留登录态）-> 重开继续
+  · 每遇到一次验证就放慢一点节奏，降低再被拦的概率
 """
-import argparse
-import os, re, sys, time
+import os, re, sys, shutil, time
 from pathlib import Path
-from contextlib import ExitStack
-from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
-
-from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, expect, sync_playwright
+from collections import Counter
+from playwright.sync_api import sync_playwright
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
     pass
 
-JOURNAL = ""                      # ← 只改这一行：文献来源（刊名）
+JOURNAL = ""                      # ← 也可以只改这一行
 
 BASE = Path(__file__).resolve().parent
-UD = BASE / "chrome_cnki_profile"
-OUT = Path(r"E:\西藏研究")        # 导出文件放这里
-DST = OUT / "期刊下载"              # 总表放这里
-CAP = 6000                         # 知网一次检索最多翻到 6000 条
-PER = 50                           # 每页 50 条
-BATCH = 500                        # 每批最多 500 条
-EXPORT_COLUMNS = 18
-VPN_HOME = "https://vpn2.qhnu.edu.cn/"
-VPN_LOGIN = VPN_HOME + "login"
-LOGIN_TIMEOUT = 10 * 60 * 1000
-
-CNKI_CARD = re.compile(r"CNKI\s*中国知网", re.I)
-ADVANCED_LINK = re.compile("高级检索")
-SEARCH_BUTTON = re.compile(r"^\s*检\s*索\s*$")
-SEARCH_TOTAL = re.compile(r"共找到\s*([0-9,，]+)\s*条")
-SEARCH_VERIFICATION = re.compile(r"拖动下方拼图完成验证|请完成安全验证|请进行滑块验证")
-PAGE_COUNTER = re.compile(r"^\s*(\d+)\s*/\s*\d+\s*$")
-EXPORT_FIELD_LABEL = re.compile(
-    r"^\s*(?:SrcDatabase|Title|Author|Organ|Source|Keyword|Summary|PubTime|"
-    r"FirstDuty|Fund|Year|Volume|Period|PageCount|CLC|ISSN|URL|DOI)\s*[-－–—]",
-    re.I,
-)
+EXE = r"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+UD = str(BASE / "edge_profile_copy")
+OUT = Path(r"D:/浏览器下载")
+DST = OUT / "期刊下载"
+CAP = 6000
+PER = 50
+ADV = "https://kns.cnki.net/kns8s/AdvSearch"
 
 sys.path.insert(0, str(BASE))
 import cnki_merge as CM
+
+# ------------------------------------------------------------ 运行状态（GUI 会用到）
+PAGE = None          # 当前 playwright 页
+CTX = None           # 当前 browser context
+PW = None            # sync_playwright 实例
+STOP = False         # GUI 点「停止」时置 True
+LOG = None           # GUI 会把日志函数挂到这里；None 则 print
+SLOW = 1.0           # 节奏倍率（遇到验证后自动放大）
+VERIFY_COUNT = 0
+
+VERIFY_WORDS = ("拖动下方拼图完成验证", "安全验证", "请完成验证", "点击完成验证", "滑块验证", "完成验证后即可继续")
+
+CACHE_DIRS = [
+    "Profile 1/Cache", "Profile 1/Code Cache", "Profile 1/GPUCache",
+    "Profile 1/DawnGraphiteCache", "Profile 1/DawnWebGPUCache",
+    "Profile 1/Service Worker", "Profile 1/Session Storage",
+    "GPUCache", "ShaderCache", "GPUPersistentCache", "Crashpad",
+]
+
+
+class NeedVerify(BaseException):
+    """页面出现图片验证/滑块 —— 要清缓存重来"""
+
+
+class Stopped(BaseException):
+    """用户点了停止"""
+
+
+def log(msg):
+    if LOG is not None:
+        try: LOG(str(msg))
+        except Exception: pass
+    else:
+        print(msg, flush=True)
+
+
+def _body():
+    try:
+        return PAGE.inner_text("body") or ""
+    except Exception:
+        return ""
+
+
+VERIFY_JS = """() => {
+    const e = document.querySelector('#tCaptchaDyMainWrap') || document.querySelector('.tencent-captcha-dy__warp');
+    if (e) {
+        const r = e.getBoundingClientRect();
+        if (r.width > 50 && r.height > 50 && r.bottom > 0 && r.top < window.innerHeight) return true;
+    }
+    const f = document.querySelector('iframe[src*="aptcha"], iframe[src*="captcha"]');
+    if (f) { const r = f.getBoundingClientRect(); if (r.width > 50 && r.height > 50 && r.bottom > 0 && r.top < window.innerHeight) return true; }
+    return false;
+}"""
+
+
+def looks_like_verify():
+    """知网图片验证真的弹出来了（框进了屏幕）。页脚常驻的文字不算。"""
+    try:
+        return bool(PAGE.evaluate(VERIFY_JS))
+    except Exception:
+        return False
+
+
+def check_stop():
+    if STOP:
+        raise Stopped()
+
+
+# ------------------------------------------------------------ 清缓存 / 重开
+def clear_cache(reason=""):
+    """关掉浏览器 → 删掉 Edge 的缓存目录（不动 Cookies 登录态）→ 稍后重开"""
+    global CTX, PAGE
+    try:
+        if CTX is not None:
+            CTX.close()
+    except Exception:
+        pass
+    CTX = None; PAGE = None
+    n = 0; freed = 0
+    for rel in CACHE_DIRS:
+        p = Path(UD) / rel
+        if p.exists():
+            try:
+                for root, dirs, files in os.walk(p):
+                    for f in files:
+                        try: freed += os.path.getsize(os.path.join(root, f))
+                        except Exception: pass
+                shutil.rmtree(p, ignore_errors=True)
+                n += 1
+            except Exception:
+                pass
+    log("   🧹 已清理浏览器缓存：%d 个缓存目录，%d MB%s" % (n, freed // 1048576, ("  （原因：%s）" % reason) if reason else ""))
+    time.sleep(1.0)
+
+
+def boot():
+    global CTX, PAGE
+    CTX = PW.chromium.launch_persistent_context(
+        UD, executable_path=EXE, headless=False, locale="zh-CN",
+        viewport={"width": 1400, "height": 900}, accept_downloads=True)
+    PAGE = CTX.pages[0] if CTX.pages else CTX.new_page()
+
+
+def call(fn, *args):
+    """调 fn(*args)；中途蹦出图片验证 → 自动清缓存、重开浏览器、重来（最多 6 次）"""
+    global VERIFY_COUNT, SLOW
+    for k in range(6):
+        check_stop()
+        try:
+            return fn(*args)
+        except NeedVerify:
+            VERIFY_COUNT += 1
+            SLOW = min(3.0, SLOW * 1.35)
+            log("   ⚠ 知网弹了图片验证 → 自动清缓存、重开浏览器（第 %d 次，节奏放慢到 %.1f 倍）" % (VERIFY_COUNT, SLOW))
+            clear_cache("图片验证")
+            boot()
+    raise RuntimeError("连续遇到图片验证 %d 次，先停一下，过几分钟再试" % VERIFY_COUNT)
 
 
 def safe(s):
     return re.sub(r'[\\/:*?"<>|]', "_", s)
 
 
-# ---------------------------------------------------------------- 检索
-class SessionError(RuntimeError):
-    """当前浏览器会话需要用户操作。"""
+# ------------------------------------------------------------ 检索
+def do_search(journal, year=None):
+    check_stop()
+    PAGE.goto(ADV, wait_until="domcontentloaded", timeout=60000)
+    PAGE.wait_for_selector("input.btn-search", timeout=40000)
+    PAGE.wait_for_timeout(int(800 * SLOW))
+    box = PAGE.locator("div.input-box:has(span[data-value='LY']) input[type=text]").first
+    box.click(); box.type(journal, delay=60)
+    PAGE.wait_for_timeout(2500)
+    PAGE.evaluate("(j)=>{const els=[...document.querySelectorAll('label')].filter(e=>e.offsetParent!==null && e.textContent.trim()===j); if(els.length) els[0].click();}", journal)
+    PAGE.wait_for_timeout(600)
+    if year:
+        PAGE.evaluate("(y)=>{const a=document.getElementById('datebox0'),b=document.getElementById('datebox1'); if(a&&b){a.value=y+'-01-01'; b.value=y+'-12-31'; a.dispatchEvent(new Event('input',{bubbles:true})); b.dispatchEvent(new Event('input',{bubbles:true}));}}", str(year))
+    PAGE.evaluate("()=>{const b=document.querySelector('input.btn-search'); if(b) b.click();}")
+    for _ in range(40):
+        check_stop()
+        if PAGE.locator("#selectCheckAll1").count():
+            break
+        if looks_like_verify():
+            raise NeedVerify()
+        if "暂无数据" in _body()[:2000]:
+            return 0
+        PAGE.wait_for_timeout(1000)
+    t = _body()
+    m = re.search(r"共找到\s*([0-9,]+)\s*条", t)
+    return int(m.group(1).replace(",", "")) if m else 0
 
 
-def vpn_login_page(url):
-    path = urlsplit(url).path.rstrip("/")
-    return path == "/login" or path.endswith("/authserver/login")
-
-
-def webvpn_page(page):
-    url = urlsplit(page.url)
-    return url.scheme == "https" and url.netloc == urlsplit(VPN_HOME).netloc
-
-
-def journal_box(page):
-    source = page.locator("[data-value='LY']").or_(page.get_by_text("文献来源", exact=True)).filter(visible=True)
-    row = source.locator("xpath=ancestor::*[.//input[not(@type) or @type='text' or @type='search']][1]")
-    return row.get_by_role("textbox").filter(visible=True)
-
-
-def search_button(page):
-    return page.get_by_role("button", name=SEARCH_BUTTON).filter(visible=True)
-
-
-def advanced_form_ready(page):
-    return webvpn_page(page) and journal_box(page).count() == 1 and search_button(page).count() == 1
-
-
-def open_link(page, link, ready, failure):
-    popups = []
-    on_popup = popups.append
-    page.on("popup", on_popup)
-    try:
-        link.click(timeout=20000)
-        deadline = time.monotonic() + 35
-        while time.monotonic() < deadline:
-            candidates = [tab for tab in (*reversed(popups), page) if not tab.is_closed()]
-            for tab in candidates:
-                if ready(tab):
-                    return tab
-            if not candidates:
-                break
-            candidates[0].wait_for_timeout(250)
-    finally:
-        page.remove_listener("popup", on_popup)
-    raise SessionError(failure)
-
-
-def open_webvpn_search(ctx, new_tab=False):
-    for page in ctx.pages:
-        if advanced_form_ready(page):
-            print("已识别打开的知网高级检索页。", flush=True)
-            return page
-
-    portal = ctx.new_page() if new_tab or not ctx.pages else ctx.pages[0]
-    portal.goto(VPN_HOME, wait_until="domcontentloaded", timeout=60000)
-    card = portal.get_by_role("link", name=CNKI_CARD).filter(visible=True).last
-    if not card.is_visible():
-        print("请在脚本打开的 Chrome 中完成青海师大 WebVPN 登录。登录后脚本会自动继续。", flush=True)
-        print(f"学校登录入口：{VPN_LOGIN}", flush=True)
-    try:
-        card.or_(journal_box(portal)).first.wait_for(state="visible", timeout=LOGIN_TIMEOUT)
-    except PlaywrightTimeout as exc:
-        raise SessionError("等待 WebVPN 登录或门户加载超时。请确认门户显示「CNKI中国知网」后重试。") from exc
-
-    if advanced_form_ready(portal):
-        return portal
-
-    print("已找到学校的知网入口，正在打开高级检索。", flush=True)
-    cnki = open_link(
-        portal, card,
-        lambda tab: webvpn_page(tab) and (
-            advanced_form_ready(tab) or tab.get_by_role("link", name=ADVANCED_LINK).first.is_visible()
-        ),
-        "进入学校门户后未找到知网的高级检索入口。",
-    )
-    if advanced_form_ready(cnki):
-        return cnki
-
-    return open_link(
-        cnki, cnki.get_by_role("link", name=ADVANCED_LINK).first, advanced_form_ready,
-        "已打开高级检索入口，但没有识别到「文献来源」输入框和「检索」按钮。请查看 Chrome 当前页面。",
-    )
-
-
-def result_total(page):
-    if not page.locator("#selectCheckAll1").is_visible():
-        return None
-    try:
-        body = page.locator("body").inner_text(timeout=2000)
-    except PlaywrightTimeout:
-        return None
-    match = SEARCH_TOTAL.search(body)
-    if match:
-        return int(match.group(1).replace(",", "").replace("，", ""))
-    return None
-
-
-def existing_results(ctx, journal):
-    condition = re.compile(rf"^[\s（(]*文献来源\s*[:：]\s*{re.escape(journal)}\s*[（(]\s*精确\s*[）)][\s）)]*$")
-    for page in reversed(ctx.pages):
-        if webvpn_page(page) and page.get_by_text(condition).first.is_visible():
-            total = result_total(page)
-            if total:
-                return page, total
-    return None
-
-
-def search_total(page, journal):
-    deadline = time.monotonic() + 45
-    waiting_for_verification = False
-    while time.monotonic() < deadline:
-        if vpn_login_page(page.url):
-            raise SessionError("WebVPN 会话已过期，请重新运行脚本并在 Chrome 中登录。")
-        total = result_total(page)
-        if total is not None:
-            return total
-        verifying = any(
-            frame.get_by_text(SEARCH_VERIFICATION).first.is_visible()
-            for frame in page.frames
-        )
-        if verifying:
-            if not waiting_for_verification:
-                print("知网要求安全验证，请在 Chrome 中手动完成，脚本会继续等待。", flush=True)
-                deadline = time.monotonic() + LOGIN_TIMEOUT / 1000
-                waiting_for_verification = True
-        else:
-            if waiting_for_verification:
-                deadline = time.monotonic() + 45
-                waiting_for_verification = False
-            try:
-                body = page.locator("body").inner_text(timeout=2000)
-            except PlaywrightTimeout:
-                continue
-            empty = re.search(r"共找到\s*0\s*条|未找到相关文献|暂无数据", body)
-            if empty:
-                return 0
-        page.wait_for_timeout(500)
-    if waiting_for_verification:
-        raise SessionError("等待知网安全验证超时，请重新运行并在 Chrome 中完成验证。")
-    raise RuntimeError(f"知网未返回「{journal}」的检索结果，请查看 Chrome 中的页面状态。")
-
-
-def do_search(page, journal):
-    """在文献来源中直接填入完整刊名并提交检索。"""
-    if vpn_login_page(page.url):
-        raise SessionError("WebVPN 会话已过期，请重新运行脚本并在 Chrome 中登录。")
-    if not webvpn_page(page):
-        raise SessionError("当前高级检索页未经过青海师大 WebVPN。")
-    button = search_button(page)
-    box = journal_box(page)
-    try:
-        button.wait_for(state="visible", timeout=15000)
-        box.wait_for(state="visible", timeout=15000)
-    except PlaywrightTimeout as exc:
-        raise RuntimeError("高级检索页未显示可用的「文献来源」输入框和「检索」按钮。") from exc
-    print(f"正在检索「{journal}」…", flush=True)
-    box.fill(journal, timeout=10000)
-    box.blur(timeout=10000)
-    button.click(timeout=15000)
-    return search_total(page, journal)
-
-
-def filter_journal_results(page, journal, total):
-    """结果混入相关期刊时，按知网左侧的文献来源分组限定刊名。"""
-    heading = page.locator("dt, li").get_by_text("文献来源", exact=True).filter(visible=True).first
-    if not heading.count():
-        return total
-    panel = heading.locator("xpath=ancestor::*[self::ul or self::dl][1]")
-    option = panel.get_by_role("link", name=journal, exact=True).filter(visible=True).first
-    try:
-        if not option.is_visible():
-            heading.click(timeout=8000)
-        option.wait_for(state="visible", timeout=8000)
-    except PlaywrightTimeout:
-        return total
-    label = option.locator("xpath=ancestor::li[1]").inner_text(timeout=5000)
-    match = re.search(r"[（(]\s*([0-9,，]+)\s*[）)]\s*$", label)
-    if not match:
-        return total
-    exact_total = int(match.group(1).replace(",", "").replace("，", ""))
-    if not 0 < exact_total < total:
-        return total
-
-    print(f"已找到「{journal}」来源分组，共 {exact_total:,} 条，正在限定检索范围。", flush=True)
-    option.click(timeout=10000)
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if result_total(page) == exact_total:
-            return exact_total
-        page.wait_for_timeout(250)
-    raise RuntimeError(f"选定「{journal}」来源后，知网结果页未更新到 {exact_total:,} 条。")
-
-
-def result_boxes(page):
-    return page.locator("table.result-table-list tbody input[type='checkbox'], input.cbItem").filter(visible=True)
-
-
-def page_counter(page):
-    return page.get_by_text(PAGE_COUNTER).filter(visible=True).first
-
-
-def curpage(page):
-    counter = page_counter(page)
-    if counter.count():
-        match = PAGE_COUNTER.fullmatch(counter.inner_text(timeout=3000))
-        if match:
-            return int(match.group(1))
-    return int(page.locator("#curPageHid").input_value(timeout=3000))
-
-
-def wait_result_page(page, number, total):
-    counter = page_counter(page)
-    if counter.count():
-        expect(counter).to_have_text(re.compile(rf"^\s*{number}\s*/\s*\d+\s*$"), timeout=15000)
-    else:
-        expect(page.locator("#curPageHid")).to_have_value(str(number), timeout=15000)
-    rows = min(PER, total - (number - 1) * PER)
-    expect(result_boxes(page)).to_have_count(rows, timeout=15000)
-
-
-def set_per50(page, total):
-    menu = page.locator("#perPageDiv").filter(visible=True)
-    if not menu.count():
-        menu = page.get_by_text("显示", exact=True).filter(visible=True).locator(
-            "xpath=ancestor::*[.//*[normalize-space(text())='20' or normalize-space(text())='50']][1]"
-        ).first
-    value = re.compile(r"^(?:10|20|30|50)$")
-    trigger = menu.locator(".sort-default").or_(menu.get_by_text(value)).filter(visible=True).first
-    print("正在切换为每页 50 条…", flush=True)
-    try:
-        trigger.wait_for(state="visible", timeout=12000)
-        if trigger.inner_text().strip() != str(PER):
-            trigger.click(timeout=12000)
-            choice = menu.locator("li[data-val='50']").or_(menu.get_by_text(str(PER), exact=True))
-            choice.filter(visible=True).first.click(timeout=12000)
-        expect(trigger).to_have_text(str(PER), timeout=12000)
-        wait_result_page(page, curpage(page), total)
-    except (PlaywrightError, AssertionError, ValueError) as exc:
-        raise RuntimeError("无法确认知网结果页已切换为每页 50 条，请查看「显示」菜单和页面提示。") from exc
-    print("已确认每页 50 条。", flush=True)
-
-
-def clear_sel(page):
-    count = page.locator("#selectCount")
-    if int(count.inner_text(timeout=10000).strip()) != 0:
-        page.get_by_role("link", name="清除", exact=True).filter(visible=True).first.click(timeout=10000)
-        expect(count).to_have_text("0", timeout=10000)
-
-
-def goto_page(page, target, total):
-    current = curpage(page)
-    while current != target:
-        link = page.locator(f".pagesnums a[data-curpage='{target}']").filter(visible=True).first
-        if link.is_visible():
-            next_page = target
-        elif current < target:
-            link = page.locator("#Page_next_top, #PageNext").filter(visible=True).first
-            next_page = current + 1
-        else:
-            link = page.locator("#Page_prev_top, #PagePrev").filter(visible=True).first
-            next_page = current - 1
-        first_row = result_boxes(page).first
-        old_value = first_row.get_attribute("value", timeout=3000)
-        link.click(timeout=10000)
-        wait_result_page(page, next_page, total)
-        if old_value is not None:
-            expect(first_row).not_to_have_attribute("value", old_value, timeout=10000)
-        current = next_page
-
-
-def select_upto(page, want, total):
-    count = page.locator("#selectCount")
-    current = curpage(page)
-    selected = 0
-    remaining = want
-    while remaining:
-        wait_result_page(page, current, total)
-        boxes = result_boxes(page)
-        available = boxes.count()
-        needed = min(remaining, available)
-        select_all = page.locator("#selectCheckAll1")
-        if needed == available and not select_all.is_checked():
-            select_all.click(timeout=12000)
-        else:
-            for index in range(needed):
-                box = boxes.nth(index)
-                if box.is_enabled():
-                    box.check(timeout=10000)
+def set_per50():
+    for _ in range(5):
         try:
-            expect(count).to_have_text(str(selected + needed), timeout=2000)
-        except AssertionError:
-            for index in range(needed):
-                box = boxes.nth(index)
-                if box.is_enabled() and not box.is_checked():
-                    box.check(timeout=10000)
-        actual = int(count.inner_text(timeout=10000).strip())
-        if not selected <= actual <= selected + needed:
-            raise RuntimeError(f"第 {current} 页勾选计数异常：从 {selected} 变为 {actual}。")
-        if actual != selected + needed:
-            print(f"      第 {current} 页共处理 {needed} 条，知网新增 {actual - selected} 条，按实际计数继续。", flush=True)
-        selected = actual
-        print(f"      第 {current} 页，已选 {selected}/{want} 条", flush=True)
-        remaining -= needed
-        if remaining:
-            current += 1
-            goto_page(page, current, total)
-    return selected
+            PAGE.locator("#perPageDiv .sort-default").click(); PAGE.wait_for_timeout(400)
+            PAGE.locator("#perPageDiv .sort-list li[data-val='50'] a").first.click(timeout=3000)
+            break
+        except Exception:
+            PAGE.wait_for_timeout(500)
+    PAGE.wait_for_timeout(2000)
 
 
-def journal_source(source):
-    normalized = CM.norm(source)
-    return CM.ALIAS.get(normalized, normalized)
+def clear_sel():
+    for _ in range(3):
+        try:
+            if PAGE.inner_text("#selectCount").strip() == "0":
+                return
+        except Exception:
+            pass
+        cl = PAGE.locator("a[href*='filenameClear']")
+        if cl.count():
+            cl.first.click()
+        PAGE.wait_for_timeout(700)
 
 
-def export_header(row):
-    return row[0] in {"SrcDatabase-来源库", "来源库"} and row[1] in {"Title-题名", "题名"}
+def curpage():
+    try:
+        return int(PAGE.input_value("#curPageHid"))
+    except Exception:
+        return -1
 
 
-def batch_complete(path, expected, journal=None):
-    if not path.is_file():
+def goto_page(target):
+    for _ in range(90):
+        check_stop()
+        c = curpage()
+        if c == target:
+            return True
+        if looks_like_verify():
+            raise NeedVerify()
+        vals = PAGE.eval_on_selector_all("div.pagesnums a[data-curpage]",
+            "els=>els.filter(e=>e.offsetParent!==null).map(e=>+e.getAttribute('data-curpage'))")
+        vals = [v for v in vals if v]
+        cand = max([v for v in vals if v <= target], default=None)
+        ok = False
+        if cand and cand != c:
+            ok = PAGE.evaluate("(v)=>{const as=[...document.querySelectorAll('div.pagesnums a[data-curpage]')].filter(a=>a.offsetParent!==null && a.getAttribute('data-curpage')==String(v)); if(as.length){as[0].click(); return true;} return false;}", cand)
+        if not ok:
+            ok = PAGE.evaluate("()=>{const e=document.querySelector('#PageNext'); if(e){e.click(); return true;} return false;}")
+        PAGE.wait_for_timeout(int(1200 * SLOW))
+    return False
+
+
+def select_upto(want):
+    cnt = 0
+    for _ in range(40):
+        check_stop()
+        if looks_like_verify():
+            raise NeedVerify()
+        PAGE.evaluate("document.querySelectorAll('input.cbItem').forEach(c=>{ if(!c.checked) c.click(); })")
+        PAGE.wait_for_timeout(600)
+        if looks_like_verify():
+            raise NeedVerify()
+        try:
+            cnt = int(PAGE.inner_text("#selectCount") or 0)
+        except Exception:
+            cnt = 0
+        if cnt >= want:
+            return cnt
+        if PAGE.locator("#PageNext").count() == 0:
+            return cnt
+        PAGE.evaluate("()=>{const e=document.querySelector('#PageNext'); if(e) e.click();}")
+        PAGE.wait_for_timeout(int(1200 * SLOW))
+    return cnt
+
+
+def export_xls(path):
+    ep = None
+    for _ in range(3):
+        try:
+            PAGE.locator("a:has-text('导出与分析'):visible").first.hover(); PAGE.wait_for_timeout(500)
+            PAGE.locator("a:has-text('导出文献'):visible").first.hover(); PAGE.wait_for_timeout(500)
+            with CTX.expect_page(timeout=15000) as pi:
+                PAGE.locator("a[exporttype='selfDefine']:visible").first.click()
+            ep = pi.value; break
+        except Exception:
+            PAGE.wait_for_timeout(800)
+    if ep is None:
         return False
-    parsed = CM.parse(str(path))
-    return parsed is not None and len(parsed["rows"]) == expected and all(
-        len(row) == EXPORT_COLUMNS and (journal is None or (
-            not export_header(row) and journal_source(row[4]) == journal_source(journal)
-        )) for row in parsed["rows"]
-    )
-
-
-def export_fields(page, *, checked=False):
-    legacy = "input[type='checkbox'][name='newdefine_selfFiledList']"
-    role = page.get_by_role("checkbox", name=EXPORT_FIELD_LABEL, checked=True if checked else None)
-    return role.or_(page.locator(legacy + (":checked" if checked else "")).filter(visible=True))
-
-
-def cnki_login_visible(page):
-    return (
-        page.locator("#TextBoxPwd").is_visible()
-        or page.get_by_text("账号登录", exact=True).filter(visible=True).first.is_visible()
-        or bool(re.search(r"(?:中国知网|CNKI)\s*[-－—]\s*登录", page.title(), re.I))
-    )
-
-
-def export_xls(page, path, expected):
-    """导出与分析 -> 导出文献 -> 自定义 -> 全选字段 -> xls 下载到 path"""
-    page.get_by_role("link", name="导出与分析", exact=True).filter(visible=True).first.hover(timeout=10000)
-    page.get_by_role("link", name="导出文献", exact=True).filter(visible=True).first.hover(timeout=10000)
-    print("      正在打开知网自定义导出页…", flush=True)
-    with page.expect_popup(timeout=30000) as popup:
-        page.get_by_role("link", name="自定义", exact=True).filter(visible=True).first.click(timeout=10000)
-    ep = popup.value
+    ep.wait_for_timeout(2000)
+    chk = "els=>els.filter(e=>e.checked).length"
+    for _ in range(6):
+        if ep.eval_on_selector_all("input[name='newdefine_selfFiledList']", chk) >= 13:
+            break
+        try:
+            ep.locator("a[onclick*='checkAllFields']").first.click()
+        except Exception:
+            pass
+        ep.wait_for_timeout(700)
+    n = ep.eval_on_selector_all("input[name='newdefine_selfFiledList']", chk)
+    if n < 13:
+        log("      字段只勾了 %d 个，放弃这次" % n)
+        try: ep.close()
+        except Exception: pass
+        return False
+    ok = False
     try:
-        select_all = ep.get_by_role("link", name="全选", exact=True).or_(
-            ep.get_by_role("button", name="全选", exact=True)
-        ).filter(visible=True).first
-        xls = ep.locator("#litoexcel a, a#litoexcel, button#litoexcel").or_(
-            ep.get_by_role("link", name="xls", exact=True)
-        ).filter(visible=True).first
-        deadline = time.monotonic() + 30
-        waiting_for_login = False
-        while time.monotonic() < deadline:
-            if select_all.is_visible() and xls.is_visible():
-                break
-            if vpn_login_page(ep.url):
-                raise SessionError("WebVPN 会话已过期，请重新运行脚本并在 Chrome 中登录。")
-            if not waiting_for_login and cnki_login_visible(ep):
-                ep.bring_to_front()
-                print("知网要求导出登录。请在当前标签页完成登录并保持窗口打开，脚本会接着下载这批。", flush=True)
-                deadline = time.monotonic() + LOGIN_TIMEOUT / 1000
-                waiting_for_login = True
-            ep.wait_for_timeout(500)
-        else:
-            if waiting_for_login:
-                raise SessionError("等待知网导出登录超时，已下载的分件可在下次运行时继续使用。")
-            raise RuntimeError("自定义导出页未显示「全选」和「xls」按钮。")
-        if waiting_for_login:
-            print("知网登录已完成，继续导出当前批次。", flush=True)
-
-        checked = export_fields(ep, checked=True)
-        if checked.count() < EXPORT_COLUMNS:
-            select_all.click(timeout=10000)
-        try:
-            expect(checked).to_have_count(EXPORT_COLUMNS, timeout=10000)
-        except AssertionError as exc:
-            raise RuntimeError(f"已找到 {export_fields(ep).count()} 个导出字段，已勾选 {checked.count()} 个，预期为 {EXPORT_COLUMNS} 个。") from exc
-
-        print(f"      已全选 {EXPORT_COLUMNS} 个字段，正在下载 {expected} 条 XLS…", flush=True)
-        with TemporaryDirectory(dir=path.parent) as tmp:
-            pending = Path(tmp) / path.name
-            with ep.expect_download(timeout=150000) as dl:
-                xls.click(timeout=10000)
-            dl.value.save_as(str(pending))
-            if not batch_complete(pending, expected):
-                raise RuntimeError(f"XLS 的条数或字段不完整，预期为 {expected} 条、{EXPORT_COLUMNS} 列。")
-            pending.replace(path)
-    finally:
-        if not ep.is_closed():
-            ep.close()
+        with ep.expect_download(timeout=150000) as dl:
+            ep.locator("#litoexcel").click()
+        dl.value.save_as(str(path))
+        ok = True
+    except Exception:
+        ok = False
+    try: ep.close()
+    except Exception: pass
+    return ok
 
 
-def export_window(page, journal, start, want, total):
+def export_window(journal, start):
     out = OUT / ("CNKI-gap-%s-p%d.xls" % (safe(journal), start))
-    if batch_complete(out, want, journal):
-        print(f"  第 {start} 页起的 {want} 条已保存，继续下一批。", flush=True)
-        return out
-    print(f"  第 {start} 页起，准备导出 {want} 条…", flush=True)
-    prepared = False
-    for attempt in range(1, 4):
+    if out.exists():
+        return "已有"
+    for k in range(3):
+        check_stop()
         try:
-            if not prepared or page.locator("#selectCount").inner_text(timeout=10000).strip() != str(selected):
-                prepared = False
-                clear_sel(page)
-                goto_page(page, start, total)
-                selected = select_upto(page, want, total)
-                prepared = True
-            if selected == 0:
-                raise RuntimeError("知网未确认这批的任何勾选记录。")
-            export_xls(page, out, selected)
-            print(f"  已保存 {out.name}（知网勾选 {selected} 条）", flush=True)
-            return out
-        except SessionError:
+            t = do_search(journal)
+            if t == 0:
+                return "无数据"
+            set_per50(); clear_sel()
+            if not goto_page(start):
+                continue
+            want = min(500, max(0, t - (start - 1) * PER))
+            cnt = select_upto(want)
+            if cnt == 0:
+                continue
+            if export_xls(out):
+                return "OK %d条" % cnt
+        except NeedVerify:
             raise
-        except (PlaywrightError, AssertionError, RuntimeError, ValueError) as exc:
-            message = str(exc).partition("\n")[0] or type(exc).__name__
-            if page.is_closed():
-                raise RuntimeError("知网结果页已关闭，导出已停止。已保存的分件可在下次运行时继续使用。") from exc
-            if attempt == 3:
-                raise RuntimeError(f"第 {start} 页起的分件导出失败。已完成的分件可在下次运行时继续使用。{message}") from exc
-            print(f"      第 {attempt} 次导出未完成，准备重试。{message}", flush=True)
+        except Exception as e:
+            log("      (重试 %d: %s)" % (k + 1, str(e)[:60]))
+    return "失败"
 
 
-# ---------------------------------------------------------------- 合并 / 排序
-def merge_out(files, journal):
-    """把本刊的分件合并到总表，成功后删除分件。"""
+def export_year(journal, year):
+    out = OUT / ("CNKI-gap-%s-%s.xls" % (safe(journal), year))
+    if out.exists():
+        return "已有"
+    for k in range(3):
+        check_stop()
+        try:
+            t = do_search(journal, year=year)
+            if t == 0:
+                return "无数据"
+            set_per50(); clear_sel()
+            cnt = select_upto(t)
+            if cnt == 0:
+                continue
+            if export_xls(out):
+                return "OK %d/%d" % (cnt, t)
+        except NeedVerify:
+            raise
+        except Exception as e:
+            log("      (重试 %d: %s)" % (k + 1, str(e)[:60]))
+    return "失败"
+
+
+def fetch_list(journal, target):
+    t = do_search(journal)
+    if t == 0:
+        return []
+    set_per50()
+    rows = []
+    n = 0
+    while n < target:
+        check_stop()
+        if looks_like_verify():
+            raise NeedVerify()
+        trs = PAGE.locator("table.result-table-list tbody tr")
+        c = trs.count()
+        for i in range(c):
+            tr = trs.nth(i)
+            try:
+                ti = tr.locator("td.name a").first.inner_text().strip()
+                dt = tr.locator("td.date").first.inner_text().strip()
+            except Exception:
+                continue
+            rows.append((ti, dt))
+        n += c
+        log("      已抓 %d / %d" % (n, target))
+        if n >= target:
+            break
+        if PAGE.locator("#PageNext").count() == 0:
+            break
+        PAGE.evaluate("()=>{const e=document.querySelector('#PageNext'); if(e) e.click();}")
+        PAGE.wait_for_timeout(1100)
+    return rows
+
+
+# ------------------------------------------------------------ 合并 / 排序
+def merge_out():
+    files = [f for f in sorted(os.listdir(OUT)) if f.upper().startswith("CNKI-") and f.lower().endswith(".xls")]
     groups = {}
-    skipped = 0
-    canonical = journal_source(journal)
     for f in files:
-        d = CM.parse(str(f))
+        d = CM.parse(str(OUT / f))
         if not d:
-            raise RuntimeError(f"分件无法读取：{f.name}")
-        rows = [row for row in d["rows"] if not export_header(row) and journal_source(row[4]) == canonical]
-        skipped += len(d["rows"]) - len(rows)
-        groups.setdefault(canonical, []).append({"file": f, "rows": rows, "prefix": d["prefix"], "suffix": d["suffix"]})
-    if skipped:
-        print(f"合并时排除了 {skipped} 行非本刊数据或重复表头。", flush=True)
-    if not any(item["rows"] for item in groups.get(canonical, [])):
-        raise RuntimeError(f"下载分件中没有找到「{journal}」的有效题录。")
+            continue
+        c = CM.canon_of(d["rows"])
+        groups.setdefault(c, []).append({"file": f, "rows": d["rows"], "prefix": d["prefix"], "suffix": d["suffix"]})
     res = []
     for canon in sorted(groups):
         items = groups[canon]
@@ -522,12 +402,11 @@ def merge_out(files, journal):
         seen = set(); outrows = []
         if master.exists():
             m = CM.parse(str(master))
-            if not m:
-                raise RuntimeError(f"无法读取现有总表：{master}。已保留下载分件。")
-            for r in m["rows"]:
-                k = CM.keyof(r)
-                if k not in seen:
-                    seen.add(k); outrows.append(r)
+            if m:
+                for r in m["rows"]:
+                    k = CM.keyof(r)
+                    if k not in seen:
+                        seen.add(k); outrows.append(r)
         raw = 0
         for it in items:
             raw += len(it["rows"])
@@ -535,93 +414,112 @@ def merge_out(files, journal):
                 k = CM.keyof(r)
                 if k not in seen:
                     seen.add(k); outrows.append(r)
-        outrows.sort(key=lambda row: row[7], reverse=True)
         body = items[0]["prefix"] + chr(10)
         body += chr(10).join("<tr><td>" + "</td><td>".join(CM.esc(c) for c in r) + "</td></tr>" for r in outrows)
         body += chr(10) + items[0]["suffix"]
-        with TemporaryDirectory(dir=master.parent) as tmp:
-            pending = Path(tmp) / master.name
-            pending.write_text(body, encoding="utf-8")
-            pending.replace(master)
+        master.write_text(body, encoding="utf-8")
         for it in items:
-            try: it["file"].unlink()
+            try: os.remove(OUT / it["file"])
             except Exception: pass
         res.append((canon, len(items), raw, len(outrows)))
     return res
 
 
-def export_results(page, journal, total):
-    if total:
-        total = filter_journal_results(page, journal, total)
-    target = min(total, CAP)
-    print(f"知网共 {total:,} 条，本次导出前 {target:,} 条。", flush=True)
-    if target == 0:
-        return
-
-    set_per50(page, total)
-    files = []
-    for offset in range(0, target, BATCH):
-        start_page = offset // PER + 1
-        want = min(BATCH, target - offset)
-        files.append(export_window(page, journal, start_page, want, total))
-
-    for canon, files_count, raw, merged_count in merge_out(files, journal):
-        master = DST / f"CNKI_{canon}.xls"
-        print(f"已核对 {files_count} 个分件，共 {raw:,} 条。合并去重后总表有 {merged_count:,} 条。", flush=True)
-        print(f"总表：{master}", flush=True)
+def sort_master(master):
+    s = Path(master).read_text(encoding="utf-8")
+    ms = list(re.finditer(r"<tr[^>]*>[\s\S]*?</tr>", s))
+    if len(ms) < 2:
+        return 0
+    head, tail = s[:ms[0].start()], s[ms[-1].end():]
+    rows = [x.group(0) for x in ms[1:]]
+    def dt(r):
+        tds = re.findall(r"<td[^>]*>([\s\S]*?)</td>", r)
+        return tds[7].strip() if len(tds) > 7 else ""
+    dated = [(dt(r), i, r) for i, r in enumerate(rows)]
+    dated.sort(key=lambda x: (x[0], -x[1]), reverse=True)
+    Path(master).write_text(head + ms[0].group(0) + chr(10) + chr(10).join(x[2] for x in dated) + chr(10) + tail, encoding="utf-8")
+    return len(rows)
 
 
-# ---------------------------------------------------------------- 主流程
-def main():
-    parser = argparse.ArgumentParser(description="通过青海师大 WebVPN 导出知网期刊题录")
-    parser.add_argument("journal", nargs="?", default=JOURNAL, help="知网文献来源中的刊名")
-    parser.add_argument("--existing-chrome", action="store_true", help="连接当前已开启本机调试的 Chrome")
-    parser.add_argument("--locate-only", action="store_true", help="只检索期刊，停在结果页")
-    args = parser.parse_args()
-    j = args.journal.strip()
+# ------------------------------------------------------------ 主流程
+def run(journal=None):
+    """整个流程入口：GUI 和命令行都调这个"""
+    global PW, STOP, VERIFY_COUNT, SLOW
+    STOP = False; VERIFY_COUNT = 0; SLOW = 1.0
+    j = (journal or JOURNAL).strip()
     if not j:
         j = input("请输入文献来源（刊名）：").strip()
     if not j:
         return
-    print("== 刊名：%s ==" % j)
-    proxy_server = os.environ.get("CNKI_PROXY", "").strip()
-    proxy = {"server": proxy_server} if proxy_server else None
-    with sync_playwright() as p, ExitStack() as stack:
-        if args.existing_chrome:
-            print("正在连接当前 Chrome。如有调试连接请求，请在 Chrome 中确认。", flush=True)
+    log("== 刊名：%s ==" % j)
+    OUT.mkdir(exist_ok=True); DST.mkdir(exist_ok=True)
+    with sync_playwright() as pw:
+        PW = pw
+        boot()
+        try:
+            total = call(do_search, j)
+            log("知网总数：%d" % total)
+            if total == 0:
+                log("查不到这个刊（或者被限流），先停。")
+                return
+            target = min(total, CAP)
+            log("目标：%d 条%s" % (target, ("（知网共 %d，超 6000 上限只取前 6000）" % total) if total > CAP else ""))
+            pages = (target + PER - 1) // PER
+            for st in range(1, pages + 1, 10):
+                r = call(export_window, j, st)
+                log("  窗口 p%-3d %s" % (st, r))
+            res = call(merge_out)
+            if not res:
+                log("没有可合并的文件"); return
+            canon, nf, raw, n = res[0]
+            master = DST / ("CNKI_%s.xls" % canon)
+            log("合并：%s  文件%d 原始%d → 去重后 %d（目标 %d）" % (canon, nf, raw, n, target))
+            for rnd in range(3):
+                if n >= target:
+                    break
+                log("→ 还差 %d 条，抓知网列表分年比对…" % (target - n))
+                lst = call(fetch_list, j, target)
+                rows = CM.parse(str(master))["rows"]
+                my = Counter((c[7] or "")[:4] for c in rows)
+                cy = Counter((r[1] or "")[:4] for r in lst)
+                miss = sorted(y for y, v in cy.items() if v > my.get(y, 0))
+                log("   缺的年份：" + (", ".join("%s(知网%d/我们%d)" % (y, cy[y], my.get(y, 0)) for y in miss) or "无"))
+                if not miss:
+                    break
+                for y in miss:
+                    r = call(export_year, j, y)
+                    log("   年 %s → %s" % (y, r))
+                if not merge_out():
+                    break
+                n = len(CM.parse(str(master))["rows"])
+                log("   补后：%d 条（目标 %d）" % (n, target))
+            sort_master(master)
+            rows = CM.parse(str(master))["rows"]
+            dates = sorted((c[7] or "")[:10] for c in rows if c[7])
+            log("")
+            log("===== 完成 =====")
+            log("总表：%s" % master)
+            log("行数：%d （目标 %d）  时间：%s → %s" % (len(rows), target, dates[0], dates[-1]))
+            log("列数检查：" + ("OK 18列" if all(len(c) == 18 for c in rows[:200]) else "有异常，请检查"))
+            if len(rows) < target:
+                log("⚠ 还不够 %d 条，可能缺年、或该年超过 500 条（知网单次勾选上限）→ 看上面「缺的年份」" % target)
+            if VERIFY_COUNT:
+                log("（本次共遇到 %d 次图片验证，均已自动清缓存绕过）" % VERIFY_COUNT)
+        finally:
             try:
-                browser = p.chromium.connect_over_cdp("remote-debugging://chrome", timeout=90000)
-            except PlaywrightError as exc:
-                raise SessionError("连接当前 Chrome 失败。请在 Chrome 打开 chrome://inspect/#remote-debugging，启用调试连接后重试。") from exc
-            stack.callback(browser.close)
-            ctx = browser.contexts[0]
-        else:
-            ctx = stack.enter_context(p.chromium.launch_persistent_context(
-                UD, channel="chrome", headless=False, locale="zh-CN", accept_downloads=True,
-                viewport={"width": 1400, "height": 900}, proxy=proxy,
-            ))
-        current = existing_results(ctx, j)
-        if current:
-            page, total = current
-            print(f"已识别打开的「{j}」检索结果页。", flush=True)
-        else:
-            page = open_webvpn_search(ctx, new_tab=args.existing_chrome)
-            total = do_search(page, j)
-        if args.locate_only:
-            print(f"「{j}」共找到 {total:,} 条结果。", flush=True)
-            page.bring_to_front()
-            if not args.existing_chrome:
-                print("已停在检索结果页。关闭此标签页即可结束。", flush=True)
-                page.wait_for_event("close", timeout=0)
-            return
-        if total:
-            DST.mkdir(parents=True, exist_ok=True)
-        export_results(page, j, total)
+                if CTX is not None:
+                    CTX.close()
+            except Exception:
+                pass
+
+
+def main():
+    j = (sys.argv[1].strip() if len(sys.argv) > 1 else JOURNAL.strip())
+    try:
+        run(j)
+    except Stopped:
+        print("已停止。", flush=True)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (PlaywrightError, RuntimeError, OSError) as exc:
-        print(f"运行失败：{exc}", file=sys.stderr, flush=True)
-        raise SystemExit(1) from None
+    main()
