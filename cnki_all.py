@@ -13,7 +13,7 @@ v2 新增：
   · 遇到知网「图片验证/滑块」-> 自动关浏览器、清理 Edge 缓存（保留登录态）-> 重开继续
   · 每遇到一次验证就放慢一点节奏，降低再被拦的概率
 """
-import os, re, sys, shutil, time
+import os, re, sys, shutil, time, json
 from pathlib import Path
 from collections import Counter
 from playwright.sync_api import sync_playwright
@@ -81,6 +81,8 @@ def _body(limit=None, timeout=3000):
 
 
 VERIFY_JS = """() => {
+    const _t = document.body ? (document.body.innerText || "") : "";
+    if (_t.indexOf("请完成安全验证") >= 0 || _t.indexOf("请依次点击") >= 0) return true;
     const tEls = [...document.querySelectorAll('div,span,p,h1,h2,h3,h4,label,b,strong')].filter(e => e.children.length === 0 && /请完成安全验证|请依次点击/.test(e.textContent || ''));
     for (const e of tEls) {
         const r = e.getBoundingClientRect();
@@ -97,17 +99,195 @@ VERIFY_JS = """() => {
 }"""
 
 
-def looks_like_verify():
-    """知网图片验证真的弹出来了（框进了屏幕）。页脚常驻的文字不算。"""
+def _lv_raw(pg):
     try:
-        return bool(PAGE.evaluate(VERIFY_JS))
+        if pg.evaluate(VERIFY_JS):
+            return True
     except Exception:
-        return False
+        pass
+    try:
+        for fr in pg.frames:
+            if fr == pg.main_frame:
+                continue
+            try:
+                if fr.evaluate(VERIFY_JS):
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        u = (pg.url or "").lower()
+        if ("verify" in u) or ("captcha" in u):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+LAST_VERIFY_PAGE = None
+_LAST_TOTAL = None
+
+
+def looks_like_verify(page=None):
+    """知网图片验证真的弹出来了（滑块 / 点选文字）。传 page 可查任意页（比如导出页 ep）。"""
+    global LAST_VERIFY_PAGE
+    pg = page or PAGE
+    r = _lv_raw(pg)
+    if r:
+        LAST_VERIFY_PAGE = pg
+    return r
 
 
 def check_stop():
     if STOP:
         raise Stopped()
+
+
+
+# ------------------------------------------------------------ 自动点选验证（视觉模型）
+_KEY_NAMES = ["key.txt", "_key.txt"]
+_VISION = ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro", "glm-5.3-flash"]
+
+
+def _api_key():
+    for fn in _KEY_NAMES:
+        p = BASE / fn
+        try:
+            if p.exists():
+                t = p.read_text(encoding="utf-8").strip()
+                if t.startswith("sk-"):
+                    return t
+        except Exception:
+            pass
+    return ""
+
+
+def _verify_hint(pg):
+    """读页面上的 请依次点击【甲,乙,丙】 提示，并找弹窗区域 box"""
+    try:
+        t = pg.inner_text("body", timeout=2000) or ""
+    except Exception:
+        return None, None
+    m = re.search(r"请依次点击\s*[【\[]\s*([^】\]]+?)\s*[】\]]", t)
+    if not m:
+        return None, None
+    hint = m.group(1).strip()
+    try:
+        box = pg.evaluate("""() => {
+            const all = [...document.querySelectorAll('*')];
+            let el = all.find(e => e.children.length === 0 && (e.textContent || '').includes('请依次点击'));
+            if (!el) return null;
+            let p = el;
+            for (let i = 0; i < 8 && p; i++) {
+                const r = p.getBoundingClientRect();
+                if (r.width >= 180 && r.width < 1200 && r.height >= 120 && r.height < 800) return {x: r.x, y: r.y, w: r.width, h: r.height};
+                p = p.parentElement;
+            }
+            return null;
+        }""")
+    except Exception:
+        box = None
+    return hint, box
+
+
+def _ask_vision(png_bytes, hint, w, h, model, key):
+    import base64, requests
+    b64 = base64.b64encode(png_bytes).decode()
+    text = ("这是一个按顺序点击文字的验证码图片。请依次点击的字是：%s。\n"
+            "请仔细看图（字可能被旋转、倒置、变色、倾斜），找出这几个字在图中的位置。\n"
+            "只输出一个 JSON 数组，不要任何解释：[[x1,y1],[x2,y2],[x3,y3]]\n"
+            "坐标是这张图片的像素坐标（图片宽 %d，高 %d），必须是整数，顺序就是点击顺序。") % (hint, w, h)
+    payload = {"model": model, "max_tokens": 2000,
+               "messages": [{"role": "user", "content": [
+                   {"type": "text", "text": text},
+                   {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}]}]}
+    r = requests.post("https://token.ai-galaxy.com/v1/chat/completions",
+                      headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+                      json=payload, timeout=120)
+    if r.status_code != 200:
+        return None
+    j = r.json()
+    msg = j["choices"][0]["message"]
+    s = (msg.get("content") or "") + "\n" + (msg.get("reasoning_content") or "")
+    m = re.search(r"\[\[\s*\d+.*?\]\]", s, re.S)
+    if not m:
+        return None
+    try:
+        arr = json.loads(m.group(0))
+        return [[int(a[0]), int(a[1])] for a in arr if isinstance(a, (list, tuple)) and len(a) >= 2]
+    except Exception:
+        return None
+
+
+def try_solve_verify():
+    """检测到验证 → 用视觉模型认字找坐标 → 鼠标依次点掉。成功返回 True"""
+    pg = LAST_VERIFY_PAGE
+    if pg is None or (hasattr(pg, "is_closed") and pg.is_closed()):
+        pg = None
+        for p2 in list(CTX.pages):
+            try:
+                if looks_like_verify(p2):
+                    pg = p2
+                    break
+            except Exception:
+                pass
+    if pg is None:
+        log("      [solver] 没找到带验证的页面 (ctx.pages=%d)" % len(CTX.pages))
+        return False
+    try:
+        log("      [solver] 验证页: %s | %s" % ((pg.title() or "")[:40], (pg.url or "")[:80]))
+    except Exception:
+        pass
+    key = _api_key()
+    if not key:
+        log("      (没有 key.txt → 不能自动点验证)")
+        return False
+    for model in _VISION:
+        check_stop()
+        hint, box = _verify_hint(pg)
+        if not hint or not box:
+            log("      [solver] 读不到提示或弹框 hint=%r box=%r" % (str(hint)[:50], box))
+            try:
+                (BASE / "_verify_debug.txt").write_text((pg.inner_text("body", timeout=2000) or "")[:4000], encoding="utf-8")
+                pg.screenshot(path=str(BASE / "_verify_debug.png"))
+            except Exception:
+                pass
+            return False
+        toks = [t for t in re.split(r"[,，、\s]+", hint) if t]
+        pad = 6
+        clip = {"x": max(0, box["x"] - pad), "y": max(0, box["y"] - pad),
+                "width": box["w"] + pad * 2, "height": box["h"] + pad * 2}
+        try:
+            png = pg.screenshot(clip=clip)
+        except Exception as e:
+            log("      [solver] 截图失败: %s" % str(e)[:80])
+            return False
+        W, H = int(clip["width"]), int(clip["height"])
+        try:
+            coords = _ask_vision(png, hint, W, H, model, key)
+        except Exception as e:
+            log("      (问 %s 出错: %s)" % (model, str(e)[:60]))
+            coords = None
+        if not coords or len(coords) < len(toks):
+            log("      (%s 没给出坐标，换下一个模型)" % model)
+            continue
+        log("      🤖 %s 给了坐标 %s → 用鼠标点 %s" % (model, coords[:len(toks)], hint))
+        try:
+            for i, tok in enumerate(toks):
+                x = min(max(0, int(coords[i][0])), W - 1)
+                y = min(max(0, int(coords[i][1])), H - 1)
+                pg.mouse.click(clip["x"] + x, clip["y"] + y)
+                pg.wait_for_timeout(700)
+            pg.wait_for_timeout(1500)
+            still = looks_like_verify(pg)
+        except Exception:
+            still = True
+        if not still:
+            log("      ✔ 自动点选验证过了（%s）" % model)
+            return True
+        log("      ✗ %s 点的位置不对 → 换模型/换截图再试" % model)
+    return False
 
 
 # ------------------------------------------------------------ 清缓存 / 重开
@@ -154,16 +334,31 @@ def boot():
 def call(fn, *args):
     """调 fn(*args)；中途蹦出图片验证 → 自动清缓存、重开浏览器、重来（最多 6 次）"""
     global VERIFY_COUNT, SLOW
-    for k in range(6):
+    _WAITS = [5, 10, 15, 20, 30, 45, 60, 90, 120, 120]
+    for k in range(len(_WAITS)):
         check_stop()
         try:
             return fn(*args)
         except NeedVerify:
             VERIFY_COUNT += 1
-            SLOW = min(3.0, SLOW * 1.35)
-            log("   ⚠ 知网弹了图片验证 → 自动清缓存、重开浏览器（第 %d 次，节奏放慢到 %.1f 倍）" % (VERIFY_COUNT, SLOW))
+            log("   ⚠ 知网弹了图片验证（第 %d 次）" % VERIFY_COUNT)
+            try:
+                if try_solve_verify():
+                    SLOW = min(4.0, SLOW * 1.15)
+                    continue
+            except Stopped:
+                raise
+            except Exception as e:
+                log("   (自动点验证出错: %s)" % str(e)[:80])
+            SLOW = min(4.0, SLOW * 1.2)
+            log("   → 自动点选没成，清缓存、重开浏览器（节奏放慢到 %.1f 倍）" % SLOW)
             clear_cache("图片验证")
             boot()
+            _cd = _WAITS[min(VERIFY_COUNT - 1, len(_WAITS) - 1)]
+            log("   …等 %d 秒再试（让知网风控缓一缓，期间可点停止）" % _cd)
+            for _ in range(int(_cd)):
+                check_stop()
+                time.sleep(1)
     raise RuntimeError("连续遇到图片验证 %d 次，先停一下，过几分钟再试" % VERIFY_COUNT)
 
 
@@ -196,7 +391,10 @@ def do_search(journal, year=None):
         PAGE.wait_for_timeout(1000)
     t = _body()
     m = re.search(r"共找到\s*([0-9,]+)\s*条", t)
-    return int(m.group(1).replace(",", "")) if m else 0
+    val = int(m.group(1).replace(",", "")) if m else 0
+    if val:
+        globals()["_LAST_TOTAL"] = val
+    return val
 
 
 def set_per50():
@@ -301,7 +499,15 @@ def _new_page(before, timeout=20):
 
 
 def _open_export():
-    """打开导出页：先 JS 直点「自定义」，不行再走 hover 两级菜单"""
+    """打开导出页：先看有没有已开的文献管理中心页；否则 JS 直点「自定义」，再 hover 菜单"""
+    for pg in list(CTX.pages):
+        try:
+            if "/dm8/manage/export" in (pg.url or ""):
+                try: pg.bring_to_front()
+                except Exception: pass
+                return pg
+        except Exception:
+            pass
     before = list(CTX.pages)
     try:
         clicked = PAGE.evaluate("""() => {const a=document.querySelector("a[exporttype='selfDefine']"); if(a){ a.click(); return true; } return false; }""")
@@ -345,15 +551,24 @@ def export_xls(path):
     same_page = (ep is PAGE)
     ok = False
     try:
+        if looks_like_verify(ep):
+            if not try_solve_verify():
+                raise NeedVerify()
         reached = False
         for _ in range(40):
             check_stop()
+            if looks_like_verify(ep):
+                if try_solve_verify():
+                    continue
+                raise NeedVerify()
             if ep.locator("input[name='newdefine_selfFiledList']").count() > 0:
                 reached = True; break
             try: ep.wait_for_timeout(500)
             except Exception: pass
         if not reached:
-            log("      ✗ 导出页没出现字段列表（可能卡在登录/验证）")
+            try: _t = ep.inner_text("body", timeout=2000)[:200].replace("\n", " | ")
+            except Exception: _t = ""
+            log("      ✗ 导出页没出现字段列表（可能卡在登录/验证） %s" % _t)
             return False
         chk = "els=>els.filter(e=>e.checked).length"
         for _ in range(8):
@@ -373,35 +588,50 @@ def export_xls(path):
         if n < 13:
             log("      ✗ 字段只勾了 %d 个，放弃这次" % n)
             return False
-        for k in range(3):
+        for k in range(5):
             check_stop()
+            if looks_like_verify(ep):
+                if try_solve_verify():
+                    continue
+                raise NeedVerify()
             try:
-                with ep.expect_download(timeout=45000) as dl:
+                with ep.expect_download(timeout=8000) as dl:
                     ep.evaluate("""() => {const b=document.querySelector('#litoexcel'); if(b) b.click();}""")
                 dl.value.save_as(str(path))
                 ok = True; break
             except Exception:
+                try: ep.wait_for_timeout(300)
+                except Exception: pass
+                if looks_like_verify(ep):
+                    if try_solve_verify():
+                        continue
+                    raise NeedVerify()
                 log("      (点 xls 没接到下载，第 %d 次，再来)" % (k + 1))
-                try: ep.wait_for_timeout(1500)
+                try: ep.wait_for_timeout(1200)
                 except Exception: pass
     finally:
-        if not same_page:
+        if (not same_page) and (ok or ep is not LAST_VERIFY_PAGE):
             try: ep.close()
             except Exception: pass
     return ok
 
 
-def export_window(journal, start):
+def export_window(journal, start, reuse=False):
     out = OUT / ("CNKI-gap-%s-p%d.xls" % (safe(journal), start))
     if out.exists():
         return "已有"
     for k in range(3):
         check_stop()
         try:
-            t = do_search(journal)
-            if t == 0:
-                return "无数据"
-            set_per50(); clear_sel()
+            if reuse and _LAST_TOTAL:
+                t = _LAST_TOTAL      # 沿用当前检索结果页：不重新检索
+                set_per50()
+            else:
+                t = do_search(journal)
+                if t == 0:
+                    return "无数据"
+                set_per50()
+            clear_sel()
             if not goto_page(start):
                 continue
             want = min(500, max(0, t - (start - 1) * PER))
@@ -567,12 +797,17 @@ def run(journal=None):
                     return
                 if _done:
                     log("总表里已有 %d 条（上次的半成品）→ 跳过它已覆盖的前 %d 个窗口" % (_done, _done // 500))
+            _reuse = False
             for st in range(1, pages + 1, 10):
                 if _done and (st - 1) * PER + 500 <= _done:
                     log("  窗口 p%-3d 已有（总表里已含）跳过" % st)
                     continue
-                r = call(export_window, j, st)
+                r = call(export_window, j, st, _reuse)
                 log("  窗口 p%-3d %s" % (st, r))
+                if str(r).startswith("OK"):
+                    _reuse = True    # 下一窗口接着用同一张检索结果页（不重新检索）
+                elif _reuse and not (str(r).startswith("OK") or r == "已有"):
+                    _reuse = False
             res = call(merge_out, True)
             if not res:
                 log("没有可合并的文件"); return

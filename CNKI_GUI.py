@@ -169,7 +169,15 @@ class App:
 
 def main():
     root = tk.Tk()
-    App(root)
+    app = App(root)
+    # 命令行： python CNKI_GUI.py --list 清单.txt  → 打开界面后自动按清单开跑
+    if len(sys.argv) >= 3 and sys.argv[1] == "--list":
+        try:
+            names = A.read_journal_list(sys.argv[2])
+            if names:
+                root.after(600, lambda: app.start_batch(names))
+        except Exception:
+            pass
     root.mainloop()
 
 
