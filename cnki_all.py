@@ -468,7 +468,8 @@ def fetch_list(journal, target):
 
 
 # ------------------------------------------------------------ 合并 / 排序
-def merge_out():
+def merge_out(keep=False):
+    """把 OUT 里的分件并进总表。keep=True → 分件留着（当进度用，重跑才跳得过去）"""
     files = [f for f in sorted(os.listdir(OUT)) if f.upper().startswith("CNKI-") and f.lower().endswith(".xls")]
     groups = {}
     for f in files:
@@ -500,9 +501,10 @@ def merge_out():
         body += chr(10).join("<tr><td>" + "</td><td>".join(CM.esc(c) for c in r) + "</td></tr>" for r in outrows)
         body += chr(10) + items[0]["suffix"]
         master.write_text(body, encoding="utf-8")
-        for it in items:
-            try: os.remove(OUT / it["file"])
-            except Exception: pass
+        if not keep:
+            for it in items:
+                try: os.remove(OUT / it["file"])
+                except Exception: pass
         res.append((canon, len(items), raw, len(outrows)))
     return res
 
@@ -547,10 +549,26 @@ def run(journal=None):
             target = min(total, CAP)
             log("目标：%d 条%s" % (target, ("（知网共 %d，超 6000 上限只取前 6000）" % total) if total > CAP else ""))
             pages = (target + PER - 1) // PER
+            _have = list(OUT.glob("CNKI-gap-%s-*.xls" % safe(j)))
+            if _have:
+                log("发现上次留下的 %d 个分件 → 跳过已有的窗口，接着补剩下的" % len(_have))
+            _done = 0
+            _mf = DST / ("CNKI_%s.xls" % safe(j))
+            if (not _have) and _mf.exists():
+                try: _done = len(CM.parse(str(_mf))["rows"])
+                except Exception: _done = 0
+                if _done >= target:
+                    log("这刊的总表已经齐了（%d 条）→ 无需再跑" % _done)
+                    return
+                if _done:
+                    log("总表里已有 %d 条（上次的半成品）→ 跳过它已覆盖的前 %d 个窗口" % (_done, _done // 500))
             for st in range(1, pages + 1, 10):
+                if _done and (st - 1) * PER + 500 <= _done:
+                    log("  窗口 p%-3d 已有（总表里已含）跳过" % st)
+                    continue
                 r = call(export_window, j, st)
                 log("  窗口 p%-3d %s" % (st, r))
-            res = call(merge_out)
+            res = call(merge_out, True)
             if not res:
                 log("没有可合并的文件"); return
             canon, nf, raw, n = res[0]
@@ -571,12 +589,19 @@ def run(journal=None):
                 for y in miss:
                     r = call(export_year, j, y)
                     log("   年 %s → %s" % (y, r))
-                if not merge_out():
+                if not merge_out(True):
                     break
                 n = len(CM.parse(str(master))["rows"])
                 log("   补后：%d 条（目标 %d）" % (n, target))
             sort_master(master)
             rows = CM.parse(str(master))["rows"]
+            if len(rows) >= target:
+                for _f in list(OUT.glob("CNKI-gap-%s-*.xls" % safe(j))):
+                    try: os.remove(_f)
+                    except Exception: pass
+                log("分件已清理（已全部完成）")
+            else:
+                log("⚠ 还没完成：分件都留着，下次输入同一刊名会接着跑，不会重下")
             dates = sorted((c[7] or "")[:10] for c in rows if c[7])
             log("")
             log("===== 完成 =====")
