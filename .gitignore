@@ -13,3 +13,7 @@ __pycache__/
 # 知网导出文件
 CNKI-*.xls
 CNKI_*.xls
+
+# API key
+key.txt
+_key.txt
