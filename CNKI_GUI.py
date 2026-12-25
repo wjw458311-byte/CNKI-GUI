@@ -7,7 +7,7 @@ CNKI 期刊题录 · 图形界面（tkinter）
 窗口里填刊名 → 点「开始导出」。下方实时显示进度日志。
 遇到知网图片验证/滑块：会自动清掉 Edge 缓存、重开浏览器、接着跑。
 """
-import queue, sys, threading, traceback
+import queue, re, sys, threading, traceback
 import tkinter as tk
 from tkinter import scrolledtext, messagebox
 
@@ -34,6 +34,8 @@ class App:
         self.stop_btn = tk.Button(top, text="停止", width=8, state="disabled", command=self.stop)
         self.stop_btn.pack(side="left", padx=4)
         tk.Button(top, text="清缓存", width=8, command=self.clean).pack(side="left", padx=4)
+        self.batch_btn = tk.Button(top, text="批量跑清单…", width=12, command=self.pick_list)
+        self.batch_btn.pack(side="left", padx=4)
 
         tip = tk.Label(root, text="遇到知网图片验证/滑块 → 自动清 Edge 缓存并重开浏览器（保留登录态）。跑完总表在  D:\\浏览器下载\\期刊下载\\CNKI_<刊名>.xls",
                         anchor="w", fg="#555")
@@ -99,6 +101,44 @@ class App:
         finally:
             self.q.put(None)
 
+    # ---------------- 批量：导入 txt 清单，一本本自动跑
+    def pick_list(self):
+        if self.running:
+            return
+        from tkinter import filedialog
+        p = filedialog.askopenfilename(title="选刊名清单 txt（一行一本）", filetypes=[("txt 文本", "*.txt"), ("所有文件", "*.*")])
+        if not p:
+            return
+        try:
+            names = A.read_journal_list(p)
+        except Exception as e:
+            messagebox.showerror("读不了", str(e)); return
+        if not names:
+            messagebox.showinfo("提示", "这份清单里没读到刊名"); return
+        self.start_batch(names)
+
+    def start_batch(self, names):
+        if self.running:
+            return
+        self.running = True
+        self.btn.configure(state="disabled"); self.batch_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.status.configure(text="批量：共 %d 本" % len(names))
+        self.append("==== 批量开始：共 %d 本 ====" % len(names))
+        A.STOP = False
+        threading.Thread(target=self.worker_batch, args=(names,), daemon=True).start()
+        self.root.after(120, self.pump)
+
+    def worker_batch(self, names):
+        try:
+            A.run_queue(names)
+        except A.Stopped:
+            self.q.put("已停止。")
+        except Exception:
+            self.q.put("出错了：\n" + traceback.format_exc())
+        finally:
+            self.q.put(None)
+
     def stop(self):
         A.STOP = True
         self.status.configure(text="正在停…")
@@ -114,6 +154,8 @@ class App:
     def finish(self):
         self.running = False
         self.btn.configure(state="normal")
+        if hasattr(self, "batch_btn"):
+            self.batch_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         self.status.configure(text="就绪（可以再跑下一本）")
 

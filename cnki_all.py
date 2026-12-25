@@ -625,6 +625,41 @@ def run(journal=None):
                 pass
 
 
+def run_queue(journals):
+    """批量：按清单一本本跑；一本出错跳过继续下一本；点了停止就停。返回 (成功清单, 失败清单)"""
+    ok = []; fail = []
+    n = len(journals)
+    for k, j in enumerate(journals, 1):
+        if STOP:
+            log("已停止（队列停在第 %d/%d 本：%s）" % (k, n, j)); break
+        log("")
+        log("################  第 %d/%d 本：%s  ################" % (k, n, j))
+        try:
+            run(j)
+            ok.append(j)
+        except Stopped:
+            log("已停止（队列停在第 %d/%d 本：%s）" % (k, n, j)); break
+        except Exception as e:
+            log("✗ 这本出错了：%s —— %s；跳过，接着下一本" % (j, str(e)[:150]))
+            fail.append(j)
+    log("")
+    log("===== 批量结束：成功 %d，失败 %d，共 %d =====" % (len(ok), len(fail), n))
+    if fail:
+        log("失败的： " + "、".join(fail))
+    return ok, fail
+
+
+def read_journal_list(path):
+    """读刊名清单 txt：一行一本；会去掉行首的 '1.' '1、' 之类编号，跳过空行/# 注释/==== 行"""
+    names = []
+    for ln in open(path, encoding="utf-8", errors="ignore").read().splitlines():
+        t = re.sub(r"^\s*\d+\s*[\.、\)．]\s*", "", ln.strip()).strip()
+        if not t or t.startswith("#") or t.startswith("====="):
+            continue
+        names.append(t)
+    return names
+
+
 def main():
     j = (sys.argv[1].strip() if len(sys.argv) > 1 else JOURNAL.strip())
     try:
