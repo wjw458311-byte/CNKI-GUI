@@ -26,9 +26,36 @@ except Exception:
 JOURNAL = ""                      # ← 也可以只改这一行
 
 BASE = Path(__file__).resolve().parent
-EXE = r"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+def _find_edge():
+    for c in (r"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+              r"C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+              r"C:/Program Files/Google/Chrome/Application/chrome.exe",
+              r"C:/Program Files (x86)/Google/Chrome/Application/chrome.exe"):
+        if Path(c).exists():
+            return c
+    import shutil as _sh
+    for nm in ("msedge", "chrome"):
+        p = _sh.which(nm)
+        if p:
+            return p.replace("\\", "/")
+    return r"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+
+
+def _pick_out():
+    """输出目录：环境变量 CNKI_OUT → 有 D:/浏览器下载 就用它 → 否则 ~/Downloads/CNKI下载"""
+    env = os.environ.get("CNKI_OUT", "").strip()
+    if env:
+        return Path(env)
+    d = Path(r"D:/浏览器下载")
+    if d.exists():
+        return d
+    dl = Path.home() / "Downloads" / "CNKI下载"
+    return dl
+
+
+EXE = _find_edge()
 UD = str(BASE / "edge_profile_copy")
-OUT = Path(r"D:/浏览器下载")
+OUT = _pick_out()
 DST = OUT / "期刊下载"
 CAP = 6000
 PER = 50
@@ -220,6 +247,57 @@ def _ask_vision(png_bytes, hint, w, h, model, key):
         return None
 
 
+HUMAN_WAIT = 60      # 验证弹出来以后，等你手动点的最长时间（秒）
+RECOVER_WAIT = 300   # 等满没人点 → 当作你走开了 → 清缓存重开后，隔这么久再启动（秒）
+
+
+def _vision_assist(pg):
+    """只做识别提示：把要依次点的字（附参考坐标）打在日志里，不替你点"""
+    if pg is None:
+        return
+    key = _api_key()
+    if not key:
+        return
+    hint, box = _verify_hint(pg)
+    if not hint or not box:
+        return
+    toks = [t for t in re.split(r"[,，、\s]+", hint) if t]
+    pad = 6
+    clip = {"x": max(0, box["x"] - pad), "y": max(0, box["y"] - pad),
+            "width": box["w"] + pad * 2, "height": box["h"] + pad * 2}
+    try:
+        png = pg.screenshot(clip=clip)
+    except Exception:
+        return
+    W, H = int(clip["width"]), int(clip["height"])
+    for model in _VISION:
+        try:
+            coords = _ask_vision(png, hint, W, H, model, key)
+        except Exception:
+            coords = None
+        if coords and len(coords) >= len(toks):
+            parts = []
+            for i, t in enumerate(toks):
+                parts.append("%s→(约 %d,%d)" % (t, int(clip["x"] + coords[i][0]), int(clip["y"] + coords[i][1])))
+            log("      🤖 辅助(%s)：请在验证图上依次点  %s" % (model, "；".join(parts)))
+            return
+    log("      🤖 辅助：这次没认出坐标，你直接看图点吧")
+
+
+def wait_human_verify(pg, timeout=60):
+    """等人手动点掉验证：每秒看它还弹不弹；消失=已通过 返回 True，超时返回 False"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        check_stop()
+        try:
+            if pg is None or not looks_like_verify(pg):
+                return True
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
+
+
 def try_solve_verify():
     """检测到验证 → 用视觉模型认字找坐标 → 鼠标依次点掉。成功返回 True"""
     pg = LAST_VERIFY_PAGE
@@ -332,33 +410,45 @@ def boot():
 
 
 def call(fn, *args):
-    """调 fn(*args)；中途蹦出图片验证 → 自动清缓存、重开浏览器、重来（最多 6 次）"""
+    """调 fn(*args)；蹦出图片验证 → 等你手点(60s)；没人点→清缓存重开，隔5分钟再启动"""
     global VERIFY_COUNT, SLOW
-    _WAITS = [5, 10, 15, 20, 30, 45, 60, 90, 120, 120]
-    for k in range(len(_WAITS)):
+    for k in range(10):
         check_stop()
         try:
             return fn(*args)
         except NeedVerify:
             VERIFY_COUNT += 1
-            log("   ⚠ 知网弹了图片验证（第 %d 次）" % VERIFY_COUNT)
+            log("   ⚠ 知网弹了图片验证（第 %d 次）→ 你先点它（%d 秒内）；不动的话我自己识别着点" % (VERIFY_COUNT, HUMAN_WAIT))
+            pg = LAST_VERIFY_PAGE
             try:
-                if try_solve_verify():
-                    SLOW = min(4.0, SLOW * 1.15)
-                    continue
+                _vision_assist(pg)
             except Stopped:
                 raise
             except Exception as e:
-                log("   (自动点验证出错: %s)" % str(e)[:80])
-            SLOW = min(4.0, SLOW * 1.2)
-            log("   → 自动点选没成，清缓存、重开浏览器（节奏放慢到 %.1f 倍）" % SLOW)
-            clear_cache("图片验证")
+                log("   (辅助识别没成: %s)" % str(e)[:80])
+            if pg is not None and wait_human_verify(pg, HUMAN_WAIT):
+                log("   ✔ 你点过了验证 → 继续")
+                SLOW = min(4.0, SLOW * 1.15)
+                continue
+            log("   ⏰ %d 秒没动静 → 我自己来识别着点…" % HUMAN_WAIT)
+            try:
+                solved = try_solve_verify()
+            except Stopped:
+                raise
+            except Exception as e:
+                log("   (自动识别出错: %s)" % str(e)[:80])
+                solved = False
+            if solved:
+                log("   ✔ 自动点选验证过了 → 继续")
+                SLOW = min(4.0, SLOW * 1.15)
+                continue
+            log("   ✗ 自动也没过 → 清缓存、重开浏览器，隔 %d 分钟后再启动" % (RECOVER_WAIT // 60))
+            clear_cache("图片验证超时")
             boot()
-            _cd = _WAITS[min(VERIFY_COUNT - 1, len(_WAITS) - 1)]
-            log("   …等 %d 秒再试（让知网风控缓一缓，期间可点停止）" % _cd)
-            for _ in range(int(_cd)):
+            for _ in range(RECOVER_WAIT):
                 check_stop()
                 time.sleep(1)
+            continue
     raise RuntimeError("连续遇到图片验证 %d 次，先停一下，过几分钟再试" % VERIFY_COUNT)
 
 
@@ -552,14 +642,11 @@ def export_xls(path):
     ok = False
     try:
         if looks_like_verify(ep):
-            if not try_solve_verify():
-                raise NeedVerify()
+            raise NeedVerify()
         reached = False
         for _ in range(40):
             check_stop()
             if looks_like_verify(ep):
-                if try_solve_verify():
-                    continue
                 raise NeedVerify()
             if ep.locator("input[name='newdefine_selfFiledList']").count() > 0:
                 reached = True; break
@@ -591,8 +678,6 @@ def export_xls(path):
         for k in range(5):
             check_stop()
             if looks_like_verify(ep):
-                if try_solve_verify():
-                    continue
                 raise NeedVerify()
             try:
                 with ep.expect_download(timeout=8000) as dl:
@@ -603,8 +688,6 @@ def export_xls(path):
                 try: ep.wait_for_timeout(300)
                 except Exception: pass
                 if looks_like_verify(ep):
-                    if try_solve_verify():
-                        continue
                     raise NeedVerify()
                 log("      (点 xls 没接到下载，第 %d 次，再来)" % (k + 1))
                 try: ep.wait_for_timeout(1200)
