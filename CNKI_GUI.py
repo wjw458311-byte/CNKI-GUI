@@ -5,9 +5,12 @@ CNKI 期刊题录 · 图形界面（tkinter）
 用法：双击 打开界面.bat  或  python CNKI_GUI.py
 
 窗口里填刊名 → 点「开始导出」。下方实时显示进度日志。
-遇到知网图片验证/滑块：会自动清掉 Edge 缓存、重开浏览器、接着跑。
+遇到验证会暂停，手动处理后自动继续。
 """
-import queue, re, sys, threading, traceback
+import queue
+import sys
+import threading
+import time
 import tkinter as tk
 from tkinter import scrolledtext, messagebox
 
@@ -37,7 +40,7 @@ class App:
         self.batch_btn = tk.Button(top, text="批量跑清单…", width=12, command=self.pick_list)
         self.batch_btn.pack(side="left", padx=4)
 
-        tip = tk.Label(root, text="遇到知网图片验证/滑块 → 自动清 Edge 缓存并重开浏览器（保留登录态）。跑完总表在  D:\\浏览器下载\\期刊下载\\CNKI_<刊名>.xls",
+        tip = tk.Label(root, text=f"出现验证请在浏览器中手动完成，脚本会自动继续。总表目录  {A.DST}",
                         anchor="w", fg="#555")
         tip.pack(fill="x", padx=12)
 
@@ -50,7 +53,8 @@ class App:
 
         self.q = queue.Queue()
         A.LOG = self.q.put
-        self.running = False
+        self.running = self.closing = False
+        self.notice = self.popup = None
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ---------------- 日志输出
@@ -59,6 +63,35 @@ class App:
         self.txt.insert("end", s if s.endswith("\n") else s + "\n")
         self.txt.see("end")
         self.txt.configure(state="disabled")
+
+    def update_notice(self, notice):
+        if notice is not self.notice:
+            self.notice = notice
+            if self.popup:
+                self.popup.destroy()
+                self.popup = None
+            if not notice:
+                if not A.STOP:
+                    self.status.configure(text="正在运行", fg="#1a6dd0")
+                return
+            # 独立于主窗口，最小化期间也能显示，不阻塞浏览器或队列。
+            popup = self.popup = tk.Toplevel(self.root, bg="#183758", padx=16, pady=12)
+            popup.withdraw()
+            popup.overrideredirect(True)
+            popup.attributes("-topmost", True)
+            tk.Label(popup, text="知网导出已暂停", font=("Microsoft YaHei UI", 11, "bold"),
+                     bg="#183758", fg="white").pack(anchor="w")
+            tk.Label(popup, text=notice.message, wraplength=340, justify="left",
+                     bg="#183758", fg="white").pack(anchor="w", pady=6)
+            tk.Button(popup, text="显示浏览器", command=notice.focus.set).pack(side="left")
+            tk.Button(popup, text="收起提醒", command=popup.withdraw).pack(side="right")
+            popup.update_idletasks()
+            popup.geometry("-20-65")
+            popup.deiconify()
+        if notice:
+            seconds = max(0, int(notice.deadline - time.monotonic() + 0.99))
+            self.status.configure(text=f"{notice.message}，剩余 {seconds//60:02}:{seconds%60:02}",
+                                  fg="#b44d00")
 
     def pump(self):
         try:
@@ -71,6 +104,7 @@ class App:
         except queue.Empty:
             pass
         if self.running:
+            self.update_notice(None if A.STOP else A.VERIFYING)
             self.root.after(120, self.pump)
 
     # ---------------- 按钮
@@ -79,27 +113,7 @@ class App:
         if not j:
             messagebox.showinfo("提示", "请先填刊名（文献来源），例如：国际新闻界")
             return
-        if self.running:
-            return
-        self.running = True
-        self.btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
-        self.status.configure(text="正在运行：%s" % j)
-        self.append("==== 开始：%s ====" % j)
-        A.STOP = False
-        threading.Thread(target=self.worker, args=(j,), daemon=True).start()
-        self.root.after(120, self.pump)
-
-    def worker(self, j):
-        try:
-            A.run(j)
-            self.q.put("")
-        except A.Stopped:
-            self.q.put("已停止（点「开始导出」可重新来）。")
-        except Exception:
-            self.q.put("出错了：\n" + traceback.format_exc())
-        finally:
-            self.q.put(None)
+        self.start_batch([j])
 
     # ---------------- 批量：导入 txt 清单，一本本自动跑
     def pick_list(self):
@@ -123,19 +137,20 @@ class App:
         self.running = True
         self.btn.configure(state="disabled"); self.batch_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        self.status.configure(text="批量：共 %d 本" % len(names))
-        self.append("==== 批量开始：共 %d 本 ====" % len(names))
+        self.status.configure(text=f"正在导出，共 {len(names)} 本", fg="#1a6dd0")
         A.STOP = False
         threading.Thread(target=self.worker_batch, args=(names,), daemon=True).start()
         self.root.after(120, self.pump)
 
     def worker_batch(self, names):
         try:
-            A.run_queue(names)
+            _, fail = A.run_queue(names)
+            self.result = "有未完成的期刊，请查看日志" if fail else "已完成"
         except A.Stopped:
-            self.q.put("已停止。")
-        except Exception:
-            self.q.put("出错了：\n" + traceback.format_exc())
+            self.result = "已停止，重新运行可续跑"
+        except Exception as exc:
+            self.result = "运行出错"
+            self.q.put(str(exc)[:300])
         finally:
             self.q.put(None)
 
@@ -148,22 +163,29 @@ class App:
         if self.running:
             messagebox.showinfo("提示", "正在跑的时候先别清缓存。")
             return
-        A.clear_cache("手动清理")
-        self.append("已手动清理 Edge 缓存。")
+        try:
+            A.clear_cache()
+            self.pump()
+        except OSError as exc:
+            messagebox.showerror("清理失败", str(exc))
 
     def finish(self):
+        self.update_notice(None)
         self.running = False
         self.btn.configure(state="normal")
-        if hasattr(self, "batch_btn"):
-            self.batch_btn.configure(state="normal")
+        self.batch_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
-        self.status.configure(text="就绪（可以再跑下一本）")
+        self.status.configure(text=self.result, fg="#1a6dd0")
+        if self.closing:
+            self.root.destroy()
 
     def on_close(self):
         if self.running:
             if not messagebox.askyesno("退出", "还在跑，确定要停掉并关闭吗？"):
                 return
-            A.STOP = True
+            self.closing = True
+            self.stop()
+            return
         self.root.destroy()
 
 
@@ -176,8 +198,8 @@ def main():
             names = A.read_journal_list(sys.argv[2])
             if names:
                 root.after(600, lambda: app.start_batch(names))
-        except Exception:
-            pass
+        except OSError as exc:
+            messagebox.showerror("清单读取失败", str(exc))
     root.mainloop()
 
 
