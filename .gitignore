@@ -13,6 +13,10 @@ __pycache__/
 # 知网导出文件
 CNKI-*.xls
 CNKI_*.xls
+CNKI-gap-*.json
+CNKI_*.xls.bak
+CNKI_运行统计.csv
+CNKI_异常记录.log
 
 # API key
 key.txt
