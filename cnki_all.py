@@ -763,6 +763,18 @@ class Session:
             values = links.evaluate_all("els => els.map(a => +a.dataset.curpage).filter(Number.isInteger)")
             forward = current < dest
             jumps = [v for v in values if current < v <= dest or dest <= v < current]
+            if dest not in jumps and abs(dest-current) > 1:
+                # 仅使用可见的分页控件，提交后仍核对行号及勾选数量。
+                box = self.page.locator(".pagesnums input:visible, .pages input.page-input:visible, "
+                                        "#pageNum:visible, #pageInput:visible").first
+                button = self.page.locator(".pagesnums, .pages").get_by_text(
+                    re.compile(r"^(?:跳转|确定|GO)$", re.I)).filter(visible=True).first
+                if box.is_visible() and box.is_editable() and button.is_visible():
+                    box.fill(str(dest))
+                    button.click()
+                    self.last_turn = time.monotonic()
+                    self.ready(target, dest, selected)
+                    return
             if jumps:
                 step = max(jumps) if forward else min(jumps)
                 link = self.page.locator(f".pagesnums a[data-curpage='{step}']:visible").first
@@ -1012,6 +1024,7 @@ def download_batch(session, journal, target, start, want, path):
                 data, _ = read_download(pending, journal, want, set(), titles, allow_short=True)
                 check_stop()
                 pending.replace(path)
+                data["gap_plan"] = locate_gap(start, titles, data["rows"])
                 return data
         except (BatchError, BrowserError) as exc:
             session.guard()
@@ -1024,9 +1037,65 @@ def pending_file(journal):
     return OUT / f"CNKI-gap-{CM.safe(journal)}-补录.json"
 
 
-def mark_pending(journal, target, master):
+def locate_gap(start, titles, rows):
+    """按出现次数抵扣，保留缺失记录所在页、页内序号和题名。"""
+    gap = len(titles) - len(rows)
+    if not gap:
+        return None
+    present = Counter(title_key(row[1]) for row in rows)
+    items = []
+    for index, title in enumerate(titles):
+        key = title_key(title)
+        if present[key]:
+            present[key] -= 1
+        else:
+            items.append([start + index // PER, index % PER + 1, title])
+    # 题名差额与行数不符时不能推断具体漏项，只保留所在批次。
+    return {"gap": gap, "items": items if len(items) == gap else []}
+
+
+def mark_pending(journal, target, master, plan):
     CM.atomic_write(pending_file(journal), json.dumps(
-        {"journal": journal, "target": target, "master": str(master)}, ensure_ascii=False))
+        {"journal": journal, "target": target, "master": str(master),
+         "batches": plan}, ensure_ascii=False))
+
+
+def repair_plan(journal, target, gap):
+    marker = pending_file(journal)
+    try:
+        if marker.exists():
+            saved = json.loads(marker.read_text(encoding="utf8"))
+            plan = saved.get("batches", {})
+            if (saved["journal"] == journal and saved["target"] == target
+                    and sum(b["gap"] for b in plan.values()) == gap):
+                for key, batch in plan.items():
+                    start = int(key)
+                    items = batch["items"]
+                    if not (1 <= start <= (target+PER-1)//PER and (start-1)*PER % LIMIT == 0
+                            and 0 < batch["gap"] <= LIMIT and isinstance(items, list)
+                            and (not items or len(items) == batch["gap"])
+                            and all(start <= page < start + LIMIT//PER and 1 <= pos <= PER
+                                    and isinstance(title, str) for page, pos, title in items)):
+                        return {}
+                return plan
+        # 旧版本日志只有批次起始页。续跑时同一批可能被重复记录。
+        history = OUT / "CNKI_异常记录.log"
+        if history.exists():
+            plan = {}
+            pattern = re.compile(re.escape(f"《{journal}》 [缺行保存] ") +
+                                 r"第 (\d+) 页起已保存 (\d+)/(\d+) 条，缺 (\d+) 条")
+            for line in history.read_text(encoding="utf8").splitlines():
+                match = pattern.search(line)
+                if match:
+                    start, count, want, missing = map(int, match.groups())
+                    if (start >= 1 and (start-1)*PER % LIMIT == 0 and count + missing == want
+                            and want == min(LIMIT, target-(start-1)*PER)):
+                        plan[str(start)] = {"gap": missing, "items": []}
+            if sum(b["gap"] for b in plan.values()) == gap:
+                return plan
+    except (ValueError, TypeError, KeyError, AttributeError, OSError):
+        log("缺页记录无法使用，按目录核对。")
+    return {}
 
 
 def previous_gaps(names):
@@ -1081,7 +1150,8 @@ def supplement(session, journal, target, master):
     if not stats.shortfall:
         pending_file(journal).unlink(missing_ok=True)
         return
-    mark_pending(journal, target, master)
+    plan = repair_plan(journal, target, stats.shortfall)
+    mark_pending(journal, target, master, plan)
     fresh = bool(session.adv)
     if not fresh:
         session.connect()
@@ -1093,27 +1163,48 @@ def supplement(session, journal, target, master):
     for offset in range(0, min(target, available), LIMIT):
         check_stop()
         start = offset // PER + 1
+        batch = plan.get(str(start))
+        if plan and not batch:
+            continue
+        items = batch["items"] if batch else []
+        quota = batch["gap"] if batch else stats.shortfall
         current = session.clear(available)
         selected = []
-        session.stage = f"补录核对第{start}页起"
         last = min(start + LIMIT // PER - 1, (min(target, available) + PER - 1) // PER)
-        for page in range(start, last + 1):
+        pages = list(range(start, last + 1))
+        priority = sorted({page for page, _, _ in items if page <= last})
+        outstanding = Counter(title_key(title) for _, _, title in items)
+        if priority:
+            log(f"《{journal}》优先补录第 {priority} 页，缺 {quota} 条。")
+        else:
+            log(f"《{journal}》核对第 {start} 至 {last} 页。")
+        for page in priority + [n for n in pages if n not in priority]:
             check_stop()
+            session.stage = f"补录核对第{page}页"
             session.goto(current, page, available, len(selected))
             current = page
             titles = session.ready(available, page, len(selected), expected_checked=[])["titles"]
             positions = []
-            for pos, title in enumerate(titles):
-                if (page-1)*PER + pos >= target or len(selected) + len(positions) >= stats.shortfall:
+            preferred = {pos-1 for number, pos, title in items if number == page
+                         and pos <= len(titles) and title_key(titles[pos-1]) == title_key(title)}
+            for pos in sorted(range(len(titles)), key=lambda i: i not in preferred):
+                if len(selected) + len(positions) >= quota:
                     break
-                key = title_key(title)
-                if existing[key]:
+                if (page-1)*PER + pos >= target:
+                    continue
+                key = title_key(titles[pos])
+                if items:
+                    if outstanding[key]:
+                        positions.append(pos)
+                        outstanding[key] -= 1
+                elif existing[key]:
                     existing[key] -= 1
                 else:
                     positions.append(pos)
+            positions.sort()
             session.pick_missing(available, page, titles, positions, len(selected))
             selected.extend(titles[pos] for pos in positions)
-            if len(selected) == stats.shortfall:
+            if len(selected) == quota:
                 break
         if not selected:
             continue
@@ -1139,6 +1230,21 @@ def supplement(session, journal, target, master):
         CM.write_master(master, data, rows)
         stats.verified = len(rows)
         stats.shortfall = target - len(rows)
+        if batch:
+            batch["gap"] -= len(additions)
+            if batch["gap"]:
+                received = Counter(title_key(row[1]) for row in additions)
+                remaining = []
+                for item in items:
+                    key = title_key(item[2])
+                    if received[key]:
+                        received[key] -= 1
+                    else:
+                        remaining.append(item)
+                batch["items"] = remaining
+            else:
+                del plan[str(start)]
+            mark_pending(journal, target, master, plan)
         log(f"《{journal}》补入 {len(additions)} 条，累计 {len(rows)}/{target}。")
         if not stats.shortfall:
             pending_file(journal).unlink(missing_ok=True)
@@ -1179,6 +1285,11 @@ def export_journal(session, journal):
     sizes = state.setdefault("batch_targets", {})
     if not isinstance(sizes, dict):
         sizes = state["batch_targets"] = {}
+    locations = state.get("locations", {})
+    if not isinstance(locations, dict):
+        locations = {}
+    state["locations"] = locations
+    plan = {}
     session.stats.shortfall = 0
     for offset in range(0, target, LIMIT):
         check_stop()
@@ -1203,6 +1314,13 @@ def export_journal(session, journal):
                 data = None
         if not data:
             data = download_batch(session, journal, target, start, want, path)
+        if len(data["rows"]) < want:
+            hint = data.get("gap_plan") or locations.get(path.name)
+            if not isinstance(hint, dict) or hint.get("gap") != want - len(data["rows"]):
+                hint = {"gap": want - len(data["rows"]), "items": []}
+            locations[path.name] = plan[str(start)] = hint
+        else:
+            locations.pop(path.name, None)
         state["parts"][path.name] = digest(path)
         sizes[path.name] = want
         CM.atomic_write(checkpoint, json.dumps(state, ensure_ascii=False))
@@ -1226,7 +1344,7 @@ def export_journal(session, journal):
             shutil.copy2(master, backup)
     CM.write_master(master, data, rows)
     if session.stats.shortfall:
-        mark_pending(journal, target, master)
+        mark_pending(journal, target, master, plan)
     else:
         pending_file(journal).unlink(missing_ok=True)
     done = _load_done() | {journal}

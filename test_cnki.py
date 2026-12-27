@@ -238,6 +238,39 @@ class DataTest(unittest.TestCase):
                 self.assertCountEqual([r[1] for r in rows], titles)
                 self.assertEqual(session.download.call_count, 4)
 
+    def test_last_page_only_after_resume(self):
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            root = Path(folder)
+            session = Mock(adv="local", stats=a.JournalStats())
+            session.search.return_value = 6000
+            titles = [f"题名{i}" for i in range(6000)]
+            session.prepare.return_value = titles[:50]
+            def select(start, target, want):
+                session.offset = (start-1)*50
+                return titles[session.offset:session.offset+want]
+            session.select.side_effect = select
+            session.download.side_effect = lambda path: write_part(path, range(session.offset,min(5999,session.offset+500)))
+            with patch.multiple(a, OUT=root, DST=root, DONE_FILE=root/"done"):
+                a.export_journal(session,"甲")
+                self.assertEqual(a.repair_plan("甲",6000,1), {"111":{"gap":1,"items":[[120,50,"题名5999"]]}})
+                session.clear.return_value = 1
+                session.ready.return_value = {"titles": titles[-50:][::-1]}
+                session.download.side_effect = lambda path: write_part(path,[5999])
+                a.supplement(session,"甲",6000,root/"CNKI_甲.xls")
+                session.goto.assert_called_once_with(1,120,6000,0)
+                self.assertEqual(session.pick_missing.call_args.args[3], [0])
+                self.assertEqual(session.stats.verified,6000)
+                self.assertFalse(a.pending_file("甲").exists())
+
+    def test_legacy_batch_from_log(self):
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            root = Path(folder)
+            line = "《甲》 [缺行保存] 第 111 页起已保存 481/500 条，缺 19 条。"
+            (root/"CNKI_异常记录.log").write_text(line+"\n"+line,encoding="utf8")
+            with patch.object(a,"OUT",root):
+                self.assertEqual(a.repair_plan("甲",6000,19),{"111":{"gap":19,"items":[]}})
+                self.assertEqual(a.repair_plan("甲",6000,18),{})
+
     def test_legacy_gaps_and_limit(self):
         with TemporaryDirectory(dir=Path.cwd()) as folder:
             root = Path(folder)
@@ -717,6 +750,18 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"ok")
         self.assertEqual(self.s.stats.verifications, 1)
         self.assertEqual(len(self.s.ctx.pages), 1)
+
+    @patch.object(a,"PAGE_INTERVAL",0)
+    def test_direct_jump(self):
+        self.pg.evaluate("""() => {
+            const div=document.createElement('div');
+            div.className='pagesnums';
+            div.innerHTML='<input id="pageInput"><button onclick="turn(+pageInput.value)">跳转</button>';
+            document.body.append(div);
+            document.querySelector('#PageNext').remove();
+        }""")
+        self.s.goto(1,11,501,0)
+        self.assertEqual(self.pg.evaluate("+curPageHid.value"),11)
 
     def test_http_limit(self):
         self.pg.route("**/busy", lambda route: route.fulfill(status=429, body="slow"))
