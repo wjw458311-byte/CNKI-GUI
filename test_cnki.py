@@ -42,8 +42,46 @@ class DataTest(unittest.TestCase):
                     patch.object(a, "browser", return_value=nullcontext(Mock())), \
                     patch.object(a, "export_journal", side_effect=[a.MissingSource(), None]):
                 self.assertEqual(a.run_queue(["甲", "乙"]), (["乙"], []))
-            self.assertIn("不存在 1 本，未运行 0 本。本次导出成功率 100.0%", "".join(logs))
-            self.assertIn("甲,不存在", (root/"CNKI_运行统计.csv").read_text(encoding="utf-8-sig"))
+            self.assertIn("未找到 1 本，未运行 0 本。本次导出成功率 100.0%", "".join(logs))
+            self.assertIn("甲,未找到", (root/"CNKI_运行统计.csv").read_text(encoding="utf-8-sig"))
+
+    def test_missing_mark_survives_success_and_skips_next_run(self):
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            root = Path(folder)
+            done = root/"done"
+            done.write_text("已完成\n", encoding="utf8")
+            with patch.multiple(a, OUT=root, DST=root, DONE_FILE=done), patch.object(
+                    a, "browser", return_value=nullcontext(Mock())), patch.object(
+                    a, "export_journal", side_effect=a.MissingSource()) as export:
+                a.run_queue(["未收录"])
+                a._save_done("新刊")
+                self.assertEqual(a._load_done(), {"已完成","未收录","新刊"})
+                self.assertIn("未收录【未找到】", done.read_text("utf8"))
+                self.assertEqual(set(a.read_journal_list(done)),a._load_done())
+                a.run_queue(["未收录"])
+                export.assert_called_once()
+                a._save_done("未收录")
+                self.assertNotIn("【未找到】", done.read_text("utf8"))
+
+    def test_existing_checkpoint_missing_not_marked(self):
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            root = Path(folder)
+            (root/"CNKI-gap-甲.json").write_text("{}")
+            with patch.multiple(a, OUT=root, DST=root, DONE_FILE=root/"done"), patch.object(
+                    a, "browser", return_value=nullcontext(Mock())), patch.object(
+                    a, "export_journal", side_effect=a.MissingSource()):
+                self.assertEqual(a.run_queue(["甲"]), ([],["甲"]))
+                self.assertFalse(a.DONE_FILE.exists())
+
+    def test_zero_results_marked(self):
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            root = Path(folder)
+            session = Mock(adv="local")
+            session.search.return_value = 0
+            with patch.multiple(a, OUT=root, DST=root, DONE_FILE=root/"done"), patch.object(
+                    a, "browser", return_value=nullcontext(session)):
+                a.run_queue(["甲"])
+                self.assertEqual(a.DONE_FILE.read_text("utf8").strip(), "甲【未找到】")
 
     def test_stats_and_queue(self):
         with TemporaryDirectory(dir=Path.cwd()) as folder:
@@ -738,6 +776,41 @@ class BrowserTest(unittest.TestCase):
                 a.supplement(self.s, "甲", 101, master)
             self.assertEqual(self.pg.evaluate("clicks"), [2,53])
             self.assertEqual(len(cm.parse(master)["rows"]),101)
+
+    def test_download_reuses_same_named_window_same_url(self):
+        self.pg.evaluate("""() => {
+            const a = document.querySelector('[exporttype]');
+            a.onclick = () => setTimeout(() => window.open('/export','cnkiExport'), 350);
+        }""")
+        with self.pg.expect_popup() as popup:
+            self.pg.evaluate("() => {window.open('/export','cnkiExport')}")
+        old = popup.value
+        old.wait_for_selector("#litoexcel")
+        old.evaluate("() => {window.downloadXls=()=>{throw Error('stale')}}")
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            path = Path(folder)/"test.xls"
+            self.s.download(path)
+            self.assertEqual(path.read_bytes(), b"ok")
+            self.assertTrue(old.is_closed())
+
+    def test_download_ignores_unmodified_export_tab(self):
+        stale = self.pg.context.new_page()
+        stale.goto("https://offline.test/export")
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            path = Path(folder)/"test.xls"
+            self.s.download(path)
+            self.assertEqual(path.read_bytes(), b"ok")
+            self.assertFalse(stale.is_closed())
+            self.assertEqual(stale.locator("input:checked").count(), 0)
+
+    def test_download_named_fields_and_text_xls(self):
+        content = EXPORT.replace("id=\"litoexcel\"", "").replace("name=\"newdefine_selfFiledList\"", 'aria-label="Title-题名"')
+        self.pg.context.route("**/export", lambda route: route.fulfill(
+            content_type="text/html; charset=utf-8", body=content))
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            path = Path(folder)/"test.xls"
+            self.s.download(path)
+            self.assertEqual(path.read_bytes(), b"ok")
 
     def test_export_verification(self):
         self.pg.context.route("**/export", lambda route: route.fulfill(

@@ -22,6 +22,10 @@ BASE = Path(__file__).resolve().parent
 UD = BASE / "edge_profile_copy"
 OUT, DST = CM.SRC, CM.DST
 DONE_FILE = OUT / "_已完成_期刊.txt"
+NOT_FOUND = "【未找到】"
+EXPORT_LABEL = re.compile(
+    r"^(?:SrcDatabase|Title|Author|Organ|Source|Keyword|Summary|PubTime|FirstDuty|Fund|"
+    r"Year|Volume|Period|PageCount|CLC|ISSN|URL|DOI)\s*[-－–—]", re.I)
 VPN_HOME = "https://vpn2.qhnu.edu.cn/login"
 ADV = "https://kns.cnki.net/kns8s/AdvSearch"
 SOURCE_BOX = "div.input-box:has(span[data-value='LY']) input[type=text]"
@@ -153,10 +157,27 @@ def show_browser(pg):
         pg.bring_to_front()
 
 
+def _done_entries():
+    """按原刊名索引，兼容未带标注的旧名单。"""
+    entries = {}
+    if DONE_FILE.exists():
+        for line in DONE_FILE.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            name = line.removesuffix(NOT_FOUND).strip()
+            if name:
+                entries[name] = line.endswith(NOT_FOUND)
+    return entries
+
+
 def _load_done():
-    if not DONE_FILE.exists():
-        return set()
-    return set(DONE_FILE.read_text(encoding="utf-8-sig").splitlines())
+    return set(_done_entries())
+
+
+def _save_done(journal, *, missing=False):
+    entries = _done_entries()
+    entries[journal] = missing
+    CM.atomic_write(DONE_FILE, "".join(
+        name + (NOT_FOUND if entries[name] else "") + "\n" for name in sorted(entries)))
 
 
 def _find_edge():
@@ -831,12 +852,20 @@ class Session:
     def download(self, path):
         self.stage = "下载分件"
         pg = self.page
-        before = set(self.ctx.pages)
         self.guard()
         if self.selection_snapshot:
             target, number, count, checked, titles = self.selection_snapshot
             self.ready(target, number, count, expected_checked=checked, expected_titles=titles,
                        settle=SELECTION_SETTLE)
+        # 知网可把同一命名窗口导航到同一个网址。仅凭页面对象或网址无法判定是否是新批次。
+        before = {}
+        for tab in self.ctx.pages:
+            if tab in self.ignored or tab.is_closed():
+                continue
+            try:
+                before[tab] = tab.evaluate("performance.timeOrigin")
+            except BrowserError:
+                before[tab] = None
         if not pg.evaluate("""() => {
             const item = document.querySelector("a[exporttype='selfDefine']");
             if (item) item.click();
@@ -846,22 +875,41 @@ class Session:
                 pg.get_by_text(text, exact=True).first.hover()
             pg.locator("a[exporttype='selfDefine']:visible").first.click()
 
-        fields = "input[name='newdefine_selfFiledList']"
         def opened():
             for tab in reversed(self.ctx.pages):
-                if (tab not in before or tab == pg) and tab.locator(fields).count():
-                    return tab
-        ep = self.wait(opened, "未打开本批次的自定义导出页", 35)
+                if tab.is_closed() or tab in self.ignored:
+                    continue
+                try:
+                    # 新标签、原页导出和已重新加载的旧标签都可用，静止的旧导出页不能用。
+                    if tab != pg and tab in before:
+                        if before[tab] is None or tab.evaluate("performance.timeOrigin") == before[tab]:
+                            continue
+                    fields = tab.locator("input[name='newdefine_selfFiledList']")
+                    if not fields.count():
+                        fields = tab.get_by_role("checkbox", name=EXPORT_LABEL)
+                    if fields.count():
+                        return tab, fields
+                except BrowserError:
+                    if not tab.is_closed() and tab == pg:
+                        raise
+            return None
+
+        ep, fields = self.wait(opened, "未检测到本批次新加载的自定义导出字段", 35)
+        if ep != pg and ep in before:
+            log("已确认知网复用了文献管理中心标签页，继续导出本批。")
         downloads = []
         on_download = downloads.append
         ep.on("download", on_download)
         try:
-            self.wait(lambda: ep.locator(fields).count() >= 13, "导出字段未加载")
-            ep.locator(fields).evaluate_all("els => els.forEach(e => {if (!e.checked && !e.disabled) e.click()})")
-            self.wait(lambda: ep.locator(fields).evaluate_all(
+            self.wait(lambda: fields.count() >= 13, "导出字段未加载")
+            fields.evaluate_all("els => els.forEach(e => {if (!e.checked && !e.disabled) e.click()})")
+            self.wait(lambda: fields.evaluate_all(
                 "els => els.filter(e => e.checked).length >= 13 && els.every(e => e.disabled || e.checked)"
             ), "导出字段未选全", 6)
-            ep.locator("#litoexcel").first.click()
+            xls = ep.locator("#litoexcel:visible").first
+            if not xls.is_visible():
+                xls = ep.get_by_text(re.compile(r"^xls$", re.I)).filter(visible=True).first
+            xls.click()
             self.wait(lambda: bool(downloads), "未收到 XLS 下载", 60)
             downloads[0].save_as(str(path))
         finally:
@@ -1259,7 +1307,7 @@ def export_journal(session, journal):
     target = min(total, CAP)
     session.stats.target = target
     if not target:
-        raise BatchError("未找到题录")
+        raise MissingSource(f"《{journal}》检索返回 0 条题录")
     log(f"《{journal}》知网 {total} 条，本次目标 {target} 条。")
     head = session.prepare(target)
     name = CM.safe(journal)
@@ -1347,8 +1395,7 @@ def export_journal(session, journal):
         mark_pending(journal, target, master, plan)
     else:
         pending_file(journal).unlink(missing_ok=True)
-    done = _load_done() | {journal}
-    CM.atomic_write(DONE_FILE, "\n".join(sorted(done)) + "\n")
+    _save_done(journal)
     log(f"完成 {len(rows)} 条，总表保存在 {master}")
     for file in [*parts, checkpoint]:
         try:
@@ -1401,14 +1448,21 @@ def run_queue(journals):
                         fail.discard(journal)
                         ok.add(journal)
                 except MissingSource as exc:
-                    if stats.target or phase == 2:
+                    if (stats.target or phase == 2 or (OUT / f"CNKI-gap-{CM.safe(journal)}.json").exists()
+                            or pending_file(journal).exists()):
                         fail.add(journal)
                         record_failure(journal, exc)
                         log(f"《{journal}》来源未加载，保留断点。")
                     else:
-                        status = "不存在"
-                        missing.add(journal)
-                        log(f"{exc}，按不存在跳过。")
+                        try:
+                            _save_done(journal, missing=True)
+                        except OSError as error:
+                            fail.add(journal)
+                            log(f"《{journal}》未找到，写入完成名单失败。{error}")
+                        else:
+                            status = "未找到"
+                            missing.add(journal)
+                            log(f"《{journal}》未找到，已在完成名单中标注。")
                 except (Stopped, KeyboardInterrupt):
                     status = "已停止"
                     raise
@@ -1444,9 +1498,9 @@ def run_queue(journals):
     attempted = success + len(fail)
     rate = f"{success / attempted:.1%}" if attempted else "无新任务"
     log(f"队列结束，完成 {success} 本，未完成 {len(fail)} 本，跳过 {len(skipped)} 本，"
-        f"不存在 {len(missing)} 本，未运行 {len(names)-len(ok)-len(fail)-len(missing)} 本。本次导出成功率 {rate}。")
+        f"未找到 {len(missing)} 本，未运行 {len(names)-len(ok)-len(fail)-len(missing)} 本。本次导出成功率 {rate}。")
     if missing:
-        log("不存在：" + "、".join(n for n in names if n in missing))
+        log("未找到：" + "、".join(n for n in names if n in missing))
     if fail:
         log("未完成：" + "、".join(n for n in names if n in fail))
     return [n for n in names if n in ok], [n for n in names if n in fail]
@@ -1462,7 +1516,7 @@ def read_journal_list(path):
     for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
         name = re.sub(r"^\s*\d+\s*[.、)．]\s*", "", line).strip()
         if name and not name.startswith(("#", "=====")):
-            names.append(name)
+            names.append(name.removesuffix(NOT_FOUND).strip())
     return list(dict.fromkeys(names))
 
 
